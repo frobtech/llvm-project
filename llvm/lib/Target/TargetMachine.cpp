@@ -107,14 +107,41 @@ TargetMachine::createMCStreamer(raw_pwrite_stream &Out,
 
 static bool isLinkerReservedNonDlsSymbol(StringRef Name) {
   return Name == "__dso_handle" || Name == "__ehdr_start" ||
-         Name == "_DYNAMIC" || Name == "_GLOBAL_OFFSET_TABLE_" ||
-         Name.starts_with("__start_") || Name.starts_with("__stop_");
+         Name == "_DYNAMIC" || Name == "_GLOBAL_OFFSET_TABLE_";
 }
 
-static bool hasCustomNonDlsSection(const GlobalVariable &GVar) {
-  return GVar.hasSection() || GVar.hasAttribute("bss-section") ||
-         GVar.hasAttribute("data-section") ||
-         GVar.hasAttribute("relro-section");
+// Whether a definition may be placed in the named section as DLS. Names that
+// start with "." are reserved for the system and have meaning to the linker,
+// the dynamic loader, or other tools (.data, .bss, .data.rel.ro, .init_array,
+// .sdata, .note.*, ...), except for the DLS sections themselves. LLVM's
+// instrumentation and metadata sections are found through __start_/__stop_
+// references in runtimes and by tools that do not expect DLS. Every other
+// name gets SHF_DLS, and the linker keeps such sections contiguous in PT_DLS.
+static bool isDlsSectionName(StringRef Name) {
+  if (Name.starts_with("."))
+    return Name == ".dlsdata" || Name.starts_with(".dlsdata.") ||
+           Name == ".dlsbss" || Name.starts_with(".dlsbss.");
+  for (StringRef Prefix :
+       {"__llvm", "llvm_", "llvm.", "__sancov", "__asan", "asan_globals",
+        "__hwasan", "hwasan_globals", "__msan", "__memprof"})
+    if (Name.starts_with(Prefix))
+      return false;
+  return true;
+}
+
+// Whether a variable's storage may be DLS. A declaration is treated as
+// possibly DLS unless its own explicit section rules that out. A definition
+// is DLS only if it is not constant, so that a constant is never DLS whether
+// or not it needs relocations, and all the constants in one custom section
+// agree. A non-constant definition in a custom section (explicit, or
+// "#pragma clang section" for its kind) is DLS if the section name allows it.
+static bool isDlsStorage(const TargetMachine &TM, const GlobalVariable &GVar) {
+  if (GVar.isDeclarationForLinker())
+    return !GVar.hasSection() || isDlsSectionName(GVar.getSection());
+  if (GVar.isConstant())
+    return false;
+  StringRef Name = TargetLoweringObjectFile::getCustomSectionName(&GVar, TM);
+  return Name.empty() || isDlsSectionName(Name);
 }
 
 static bool mayUseDls(const TargetMachine &TM, const GlobalValue *GV) {
@@ -128,12 +155,11 @@ static bool mayUseDls(const TargetMachine &TM, const GlobalValue *GV) {
   if (!M || !M->getDls())
     return false;
   const auto *GVar = dyn_cast_or_null<GlobalVariable>(GV->getAliaseeObject());
-  if (!GVar || (!GVar->isDeclarationForLinker() && GVar->isConstant()) ||
-      GVar->isThreadLocal() || hasCustomNonDlsSection(*GVar) ||
-      GVar->hasAppendingLinkage() || GVar->hasAttribute("no-dls") ||
+  if (!GVar || GVar->isThreadLocal() || GVar->hasAppendingLinkage() ||
+      GVar->hasAttribute("no-dls") ||
       isLinkerReservedNonDlsSymbol(GVar->getName()))
     return false;
-  return true;
+  return isDlsStorage(TM, *GVar);
 }
 
 bool TargetMachine::isLargeDataSize(uint64_t Size) const {

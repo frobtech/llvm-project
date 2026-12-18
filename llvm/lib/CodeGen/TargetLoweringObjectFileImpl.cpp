@@ -496,7 +496,8 @@ static SectionKind getELFKindForNamedSection(StringRef Name, SectionKind K) {
       Name.starts_with(".gnu.linkonce.b.") ||
       Name.starts_with(".llvm.linkonce.b.") || Name == ".sbss" ||
       Name.starts_with(".sbss.") || Name.starts_with(".gnu.linkonce.sb.") ||
-      Name.starts_with(".llvm.linkonce.sb."))
+      Name.starts_with(".llvm.linkonce.sb.") || Name == ".dlsbss" ||
+      Name.starts_with(".dlsbss."))
     return SectionKind::getBSS();
 
   if (Name == ".tdata" || Name.starts_with(".tdata.") ||
@@ -889,6 +890,9 @@ static MCSection *selectExplicitSectionGlobal(const GlobalObject *GO,
   auto [Group, IsComdat, ExtraFlags, Type, EntrySize] =
       getGlobalObjectInfo(GO, TM, SectionName, Kind);
   Flags |= ExtraFlags;
+
+  if ((Kind.isData() || Kind.isBSS()) && TM.shouldUseDls(GO))
+    Flags |= ELF::SHF_DLS;
 
   const unsigned UniqueID = calcUniqueIDUpdateFlagsAndSize(
       GO, SectionName, Kind, TM, Ctx, Mang, Flags, EntrySize, NextUniqueID,

@@ -58,6 +58,32 @@ AArch64ELFObjectWriter::AArch64ELFObjectWriter(uint8_t OSABI, bool IsILP32)
 // assumes IsILP32 is true
 bool AArch64ELFObjectWriter::isNonILP32reloc(const MCFixup &Fixup,
                                              AArch64::Specifier RefKind) const {
+  // DLS GOT relaxation relocations (:dls_got_lo12: and :dls_lo12:) are LP64
+  // only and have no ILP32 encoding.
+  if (RefKind == AArch64::S_DLS_GOT_LO12 &&
+      Fixup.getKind() == AArch64::fixup_aarch64_ldst_imm12_scale8) {
+    reportError(Fixup.getLoc(),
+                "relocation R_AARCH64_DLS_GOT_LO12 is not supported in ILP32");
+    return true;
+  }
+  if (RefKind == AArch64::S_DLS_LO12) {
+    switch (Fixup.getKind()) {
+    case AArch64::fixup_aarch64_add_imm12:
+      reportError(Fixup.getLoc(),
+                  "relocation R_AARCH64_DLS_ADD12 is not supported in ILP32");
+      return true;
+    case AArch64::fixup_aarch64_ldst_imm12_scale1:
+    case AArch64::fixup_aarch64_ldst_imm12_scale2:
+    case AArch64::fixup_aarch64_ldst_imm12_scale4:
+    case AArch64::fixup_aarch64_ldst_imm12_scale8:
+    case AArch64::fixup_aarch64_ldst_imm12_scale16:
+      reportError(Fixup.getLoc(),
+                  "relocation R_AARCH64_DLS_LDST12 is not supported in ILP32");
+      return true;
+    default:
+      break;
+    }
+  }
   if (Fixup.getKind() != AArch64::fixup_aarch64_movw)
     return false;
   switch (RefKind) {
@@ -288,12 +314,20 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
       }
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(ADD_ABS_LO12_NC);
+      // Map :dls_lo12: on an unshifted ADD (immediate) to R_AARCH64_DLS_ADD12.
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_ADD12;
 
       reportError(Fixup.getLoc(), "invalid fixup for add (uimm12) instruction");
       return ELF::R_AARCH64_NONE;
     case AArch64::fixup_aarch64_ldst_imm12_scale1:
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(LDST8_ABS_LO12_NC);
+      // All 1/2/4/8/16-byte unsigned-immediate load/store :dls_lo12: fixups
+      // map to R_AARCH64_DLS_LDST12; the linker decodes the access scale from
+      // the instruction word.
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_LDST12;
       if (SymLoc == AArch64::S_DTPREL && !IsNC)
         return R_CLS(TLSLD_LDST8_DTPREL_LO12);
       if (SymLoc == AArch64::S_DTPREL && IsNC)
@@ -309,6 +343,8 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
     case AArch64::fixup_aarch64_ldst_imm12_scale2:
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(LDST16_ABS_LO12_NC);
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_LDST12;
       if (SymLoc == AArch64::S_DTPREL && !IsNC)
         return R_CLS(TLSLD_LDST16_DTPREL_LO12);
       if (SymLoc == AArch64::S_DTPREL && IsNC)
@@ -324,6 +360,8 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
     case AArch64::fixup_aarch64_ldst_imm12_scale4:
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(LDST32_ABS_LO12_NC);
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_LDST12;
       if (SymLoc == AArch64::S_DTPREL && !IsNC)
         return R_CLS(TLSLD_LDST32_DTPREL_LO12);
       if (SymLoc == AArch64::S_DTPREL && IsNC)
@@ -370,6 +408,12 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
     case AArch64::fixup_aarch64_ldst_imm12_scale8:
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(LDST64_ABS_LO12_NC);
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_LDST12;
+      // Map :dls_got_lo12: on a 64-bit GOT pointer load to
+      // R_AARCH64_DLS_GOT_LO12.
+      if (RefKind == AArch64::S_DLS_GOT_LO12)
+        return ELF::R_AARCH64_DLS_GOT_LO12;
       if ((SymLoc == AArch64::S_GOT || SymLoc == AArch64::S_GOT_AUTH) && IsNC) {
         AArch64::Specifier AddressLoc = AArch64::getAddressFrag(RefKind);
         bool IsAuth = (SymLoc == AArch64::S_GOT_AUTH);
@@ -419,6 +463,8 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
     case AArch64::fixup_aarch64_ldst_imm12_scale16:
       if (SymLoc == AArch64::S_ABS && IsNC)
         return R_CLS(LDST128_ABS_LO12_NC);
+      if (RefKind == AArch64::S_DLS_LO12)
+        return ELF::R_AARCH64_DLS_LDST12;
       if (SymLoc == AArch64::S_DTPREL && !IsNC)
         return R_CLS(TLSLD_LDST128_DTPREL_LO12);
       if (SymLoc == AArch64::S_DTPREL && IsNC)
@@ -505,7 +551,18 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
 }
 
 bool AArch64ELFObjectWriter::needsRelocateWithSymbol(const MCValue &Val,
-                                                     unsigned) const {
+                                                     unsigned Type) const {
+  // Keep explicit local `.L` marker symbols (e.g., `.Ldls_got_page*` /
+  // `.Ldls_got_load*`) on DLS relaxation relocations instead of folding them
+  // to section+offset, so the linker can match each relocation to its exact
+  // ADRP or GOT load node.
+  if (!IsILP32 &&
+      (Type == ELF::R_AARCH64_DLS_GOT_LO12 ||
+       Type == ELF::R_AARCH64_DLS_LDST12 || Type == ELF::R_AARCH64_DLS_ADD12))
+    return true;
+  AArch64::Specifier SymLoc = AArch64::getSymbolLoc(Val.getSpecifier());
+  if (SymLoc == AArch64::S_DLS || SymLoc == AArch64::S_DLS_GOT)
+    return true;
   // For memory-tagged symbols, ensure that the relocation uses the symbol. For
   // tagged symbols, we emit an empty relocation (R_AARCH64_NONE) in a special
   // section (SHT_AARCH64_MEMTAG_GLOBALS_STATIC) to indicate to the linker that

@@ -1,0 +1,55 @@
+## Test yaml2obj, obj2yaml, llvm-readobj, and llvm-readelf support for
+## R_AARCH64_DLS_GOT_LO12 (0x13e), R_AARCH64_DLS_LDST12 (0x13f), and
+## R_AARCH64_DLS_ADD12 (0x140).
+
+# RUN: yaml2obj %s -o %t.aarch64.o
+# RUN: llvm-readobj -r %t.aarch64.o | FileCheck %s --check-prefix=AARCH64-LLVM
+# RUN: llvm-readelf -r %t.aarch64.o | FileCheck %s --check-prefix=AARCH64-GNU
+# RUN: obj2yaml %t.aarch64.o | FileCheck %s --check-prefix=AARCH64-YAML
+
+# AARCH64-LLVM:      Section ({{.*}}) .rela.text {
+# AARCH64-LLVM-NEXT:   0x4 R_AARCH64_DLS_GOT_LO12 .Ldls_got_page0 0x0
+# AARCH64-LLVM-NEXT:   0x8 R_AARCH64_DLS_LDST12 .Ldls_got_load0 0x10
+# AARCH64-LLVM-NEXT:   0xC R_AARCH64_DLS_ADD12 .Ldls_got_load0 0x20
+# AARCH64-LLVM-NEXT: }
+# AARCH64-GNU: 0000000000000004 {{[0-9a-f]+}}0000013e R_AARCH64_DLS_GOT_LO12 {{0+}} .Ldls_got_page0 + 0
+# AARCH64-GNU: 0000000000000008 {{[0-9a-f]+}}0000013f R_AARCH64_DLS_LDST12   {{0+}}4 .Ldls_got_load0 + 10
+# AARCH64-GNU: 000000000000000c {{[0-9a-f]+}}00000140 R_AARCH64_DLS_ADD12    {{0+}}4 .Ldls_got_load0 + 20
+# AARCH64-YAML: Type: R_AARCH64_DLS_GOT_LO12
+# AARCH64-YAML: Type: R_AARCH64_DLS_LDST12
+# AARCH64-YAML: Type: R_AARCH64_DLS_ADD12
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_AARCH64
+Sections:
+  - Name: .text
+    Type: SHT_PROGBITS
+    Flags: [ SHF_ALLOC, SHF_EXECINSTR ]
+    Size: 16
+  - Name: .rela.text
+    Type: SHT_RELA
+    Info: .text
+    Relocations:
+      - Offset: 0x4
+        Symbol: .Ldls_got_page0
+        Type:   R_AARCH64_DLS_GOT_LO12
+        Addend: 0x0
+      - Offset: 0x8
+        Symbol: .Ldls_got_load0
+        Type:   R_AARCH64_DLS_LDST12
+        Addend: 0x10
+      - Offset: 0xC
+        Symbol: .Ldls_got_load0
+        Type:   R_AARCH64_DLS_ADD12
+        Addend: 0x20
+Symbols:
+  - Name:    .Ldls_got_page0
+    Section: .text
+    Value:   0x0
+  - Name:    .Ldls_got_load0
+    Section: .text
+    Value:   0x4

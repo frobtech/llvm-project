@@ -863,19 +863,21 @@ public:
     if (DarwinSpec == AArch64::S_MACHO_PAGEOFF ||
         llvm::is_contained(
             {AArch64::S_LO12, AArch64::S_GOT_LO12, AArch64::S_GOT_AUTH_LO12,
-             AArch64::S_DTPREL_LO12, AArch64::S_DTPREL_LO12_NC,
-             AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,
-             AArch64::S_GOTTPREL_LO12_NC, AArch64::S_TLSDESC_LO12,
-             AArch64::S_TLSDESC_AUTH_LO12, AArch64::S_SECREL_LO12,
-             AArch64::S_SECREL_HI12, AArch64::S_GOT_PAGE_LO15},
+             AArch64::S_DLS_LO12, AArch64::S_DTPREL_LO12,
+             AArch64::S_DTPREL_LO12_NC, AArch64::S_TPREL_LO12,
+             AArch64::S_TPREL_LO12_NC, AArch64::S_GOTTPREL_LO12_NC,
+             AArch64::S_TLSDESC_LO12, AArch64::S_TLSDESC_AUTH_LO12,
+             AArch64::S_SECREL_LO12, AArch64::S_SECREL_HI12,
+             AArch64::S_GOT_PAGE_LO15},
             ELFSpec)) {
       // Note that we don't range-check the addend. It's adjusted modulo page
       // size when converted, so there is no "out of range" condition when using
       // @pageoff.
       return true;
-    } else if (DarwinSpec == AArch64::S_MACHO_GOTPAGEOFF ||
+    } else if (ELFSpec == AArch64::S_DLS_GOT_LO12 ||
+               DarwinSpec == AArch64::S_MACHO_GOTPAGEOFF ||
                DarwinSpec == AArch64::S_MACHO_TLVPPAGEOFF) {
-      // @gotpageoff/@tlvppageoff can only be used directly, not with an addend.
+      // :dls_got_lo12: and @gotpageoff/@tlvppageoff require a zero addend.
       return Addend == 0;
     }
 
@@ -985,16 +987,20 @@ public:
     int64_t Addend;
     if (AArch64AsmParser::classifySymbolRef(Expr, ELFSpec, DarwinSpec,
                                             Addend)) {
+      if (ELFSpec == AArch64::S_DLS_LO12 && isShiftedImm() &&
+          ShiftedImm.ShiftAmount != 0)
+        return false;
       return DarwinSpec == AArch64::S_MACHO_PAGEOFF ||
              DarwinSpec == AArch64::S_MACHO_TLVPPAGEOFF ||
              (DarwinSpec == AArch64::S_MACHO_GOTPAGEOFF && Addend == 0) ||
              llvm::is_contained(
                  {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12,
-                  AArch64::S_DTPREL_HI12, AArch64::S_DTPREL_LO12,
-                  AArch64::S_DTPREL_LO12_NC, AArch64::S_TPREL_HI12,
-                  AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,
-                  AArch64::S_TLSDESC_LO12, AArch64::S_TLSDESC_AUTH_LO12,
-                  AArch64::S_SECREL_HI12, AArch64::S_SECREL_LO12},
+                  AArch64::S_DLS_LO12, AArch64::S_DTPREL_HI12,
+                  AArch64::S_DTPREL_LO12, AArch64::S_DTPREL_LO12_NC,
+                  AArch64::S_TPREL_HI12, AArch64::S_TPREL_LO12,
+                  AArch64::S_TPREL_LO12_NC, AArch64::S_TLSDESC_LO12,
+                  AArch64::S_TLSDESC_AUTH_LO12, AArch64::S_SECREL_HI12,
+                  AArch64::S_SECREL_LO12},
                  ELFSpec);
     }
 
@@ -4469,6 +4475,8 @@ bool AArch64AsmParser::parseSymbolicImmVal(const MCExpr *&ImmVal) {
                   .Case("got_lo12", AArch64::S_GOT_LO12)
                   .Case("got_auth", AArch64::S_GOT_AUTH_PAGE)
                   .Case("got_auth_lo12", AArch64::S_GOT_AUTH_LO12)
+                  .Case("dls_lo12", AArch64::S_DLS_LO12)
+                  .Case("dls_got_lo12", AArch64::S_DLS_GOT_LO12)
                   .Case("gottprel", AArch64::S_GOTTPREL_PAGE)
                   .Case("gottprel_lo12", AArch64::S_GOTTPREL_LO12_NC)
                   .Case("gottprel_g1", AArch64::S_GOTTPREL_G1)
@@ -5888,6 +5896,26 @@ bool AArch64AsmParser::validateInstruction(MCInst &Inst, SMLoc &IDLoc,
   }
   }
 
+  // Reject :dls_got_lo12: on any instruction other than a 64-bit
+  // unsigned-immediate LDR targeting a non-XZR GPR.
+  for (const MCOperand &MO : Inst) {
+    if (!MO.isExpr())
+      continue;
+    AArch64::Specifier ELFSpec;
+    AArch64::Specifier DarwinSpec;
+    int64_t Addend;
+    if (classifySymbolRef(MO.getExpr(), ELFSpec, DarwinSpec, Addend) &&
+        ELFSpec == AArch64::S_DLS_GOT_LO12) {
+      if (Inst.getOpcode() != AArch64::LDRXui)
+        return Error(IDLoc, ":dls_got_lo12: requires a 64-bit unsigned-"
+                            "immediate LDR instruction");
+      if (Inst.getOperand(0).isReg() &&
+          Inst.getOperand(0).getReg() == AArch64::XZR)
+        return Error(Loc[0], ":dls_got_lo12: cannot target xzr");
+      break;
+    }
+  }
+
   // Now check immediate ranges. Separate from the above as there is overlap
   // in the instructions being checked and this keeps the nested conditionals
   // to a minimum.
@@ -5917,7 +5945,7 @@ bool AArch64AsmParser::validateInstruction(MCInst &Inst, SMLoc &IDLoc,
 
         // Only allow these with ADDXri/ADDWri
         if (llvm::is_contained(
-                {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12,
+                {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12, AArch64::S_DLS_LO12,
                  AArch64::S_DTPREL_HI12, AArch64::S_DTPREL_LO12,
                  AArch64::S_DTPREL_LO12_NC, AArch64::S_TPREL_HI12,
                  AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,

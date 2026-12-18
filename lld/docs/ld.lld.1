@@ -934,8 +934,12 @@ and
 .Dv DT_DLS_RELR
 with an unpacked fail-fast
 .Dv R_*_DLS_RELATIVE
-sentinel relocation, and encode defined DLS symbols with
-.Dv SHN_DLS .
+sentinel relocation, encode defined DLS symbols with
+.Dv SHN_DLS ,
+and synthesize a
+.Cm GLIBC_ABI_DLS
+version dependency when linking against glibc
+.Pa libc.so.* .
 This requires support in the dynamic loader, so it must be requested
 explicitly.
 A relocatable link

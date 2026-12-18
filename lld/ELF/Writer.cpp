@@ -2053,6 +2053,9 @@ void Writer::finalizeSections() {
   if (ctx.in.mipsGot)
     ctx.in.mipsGot->build();
 
+  if (!ctx.arg.relocatable && !ctx.arg.oFormatBinary)
+    addDlsVerneed(ctx);
+
   removeUnusedSyntheticSections(ctx);
   if (ctx.in.dlsRelrDyn && ctx.in.dlsRelrDyn->isNeeded()) {
     if (OutputSection *osec = ctx.in.dlsRelrDyn->getParent()) {

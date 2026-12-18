@@ -25,6 +25,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
@@ -50,6 +51,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
 #include "llvm/MC/MCInstrDesc.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -11657,8 +11659,15 @@ outliner::InstrType AArch64InstrInfo::getOutliningTypeImpl(
     // that would break this, so we can allow it here.
     return outliner::InstrType::Legal;
 
+  if (const MCSymbol *Sym = MI.getPreInstrSymbol();
+      Sym && Sym->getName().starts_with(ELF::DlsGotMarkerPrefix))
+    return outliner::InstrType::Illegal;
+
   // Make sure none of the operands are un-outlinable.
   for (const MachineOperand &MOP : MI.operands()) {
+    if (MOP.getTargetFlags() == AArch64II::MO_DLS_LO12 ||
+        MOP.getTargetFlags() == AArch64II::MO_DLS_GOT_LO12)
+      return outliner::InstrType::Illegal;
     // A check preventing CFI indices was here before, but only CFI
     // instructions should have those.
     assert(!MOP.isCFIIndex());

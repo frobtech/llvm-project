@@ -950,6 +950,16 @@ enum TOF {
   /// uses "__imp_aux".  For other symbols, this means it uses the mangled
   /// ("#" prefix for C) name.
   MO_ARM64EC_CALLMANGLE = 0x800,
+
+  /// ELF-only target flags for DLS relaxation (:dls_lo12: / :dls_got_lo12:).
+  /// Kept with MO_FRAGMENT == 0 and MO_GOT == 0 so passes testing `& MO_GOT`
+  /// or `(TF & MO_FRAGMENT) == MO_PAGEOFF` never match DLS relaxation operands,
+  /// while remaining disjoint from valid MO_PREL uses (which always carry a
+  /// non-zero MO_G0..MO_G3 fragment) within MachineOperand's 12-bit field.
+  /// Because these reuse MO_PREL/MO_NC bit values, MIR printers serialize them
+  /// as aarch64-prel / aarch64-nc.
+  MO_DLS_LO12 = MO_PREL,
+  MO_DLS_GOT_LO12 = MO_PREL | MO_NC,
 };
 } // end namespace AArch64II
 

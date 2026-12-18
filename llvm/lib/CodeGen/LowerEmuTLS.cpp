@@ -140,6 +140,8 @@ bool addEmuTlsVar(Module &M, const GlobalVariable *GV) {
   StructType *EmuTlsVarType = StructType::create(ElementTypes);
   EmuTlsVar = M.getOrInsertGlobal(EmuTlsVarName, EmuTlsVarType);
   copyLinkageVisibility(M, GV, EmuTlsVar);
+  if (M.getDls())
+    EmuTlsVar->addAttribute("no-dls");
 
   // Define "__emutls_t.*" and "__emutls_v.*" only if GV is defined.
   if (!GV->hasInitializer())

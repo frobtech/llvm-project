@@ -1595,6 +1595,8 @@ void HWAddressSanitizer::instrumentGlobal(GlobalVariable *GV, uint8_t Tag) {
                                    GlobalValue::ExternalLinkage, Initializer,
                                    GV->getName() + ".hwasan");
   NewGV->copyAttributesFrom(GV);
+  if (M.getDls())
+    NewGV->addAttribute("no-dls");
   NewGV->setLinkage(GlobalValue::PrivateLinkage);
   NewGV->copyMetadata(GV, 0);
   NewGV->setAlignment(

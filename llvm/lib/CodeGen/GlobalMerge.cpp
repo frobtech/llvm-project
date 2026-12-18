@@ -696,6 +696,12 @@ bool GlobalMergeImpl::run(Module &M) {
     if (GV.isDeclaration() || GV.isThreadLocal() || GV.hasImplicitSection())
       continue;
 
+    // Under DLS, a merged global would not carry these attributes, so it would
+    // become DLS storage in place of globals that were opted out of DLS.
+    if (M.getDls() &&
+        (GV.hasAttribute("no-dls") || GV.hasAttribute("no-dls-placement")))
+      continue;
+
     // It's not safe to merge globals that may be preempted
     if (TM && !TM->shouldAssumeDSOLocal(&GV))
       continue;

@@ -1560,6 +1560,10 @@ void DynamicReloc::finalize(Ctx &ctx, SymbolTableBaseSection *symt) {
   isFinal = true; // Catch errors
 }
 
+static bool isDlsRelativeRel(Ctx &ctx, RelType type) {
+  return ctx.target->dlsRelativeRel != 0 && type == ctx.target->dlsRelativeRel;
+}
+
 void RelocationBaseSection::computeRels() {
   SymbolTableBaseSection *symTab = ctx.in.dynSymTab.get();
   parallelForEach(relativeRelocs, [&ctx = ctx, symTab](DynamicReloc &rel) {
@@ -1575,16 +1579,28 @@ void RelocationBaseSection::computeRels() {
       relocs.begin(), relocs.end(),
       [t = ctx.target->iRelativeRel](auto &r) { return r.type != t; });
 
+  // Place unpacked R_*_DLS_RELATIVE relocations first among the non-relative
+  // relocations, with or without -z combreloc. A loader that calls IFUNC
+  // resolvers while it applies symbolic relocations then has every DLS
+  // pointer relocated before a resolver can run. They stay out of the
+  // R_*_RELATIVE prefix that DT_REL[A]COUNT describes.
+  auto dlsEnd = std::stable_partition(relocs.begin(), irelative, [&](auto &r) {
+    return isDlsRelativeRel(ctx, r.type);
+  });
+
   // Sort by (!IsRelative,SymIndex,r_offset). DT_REL[A]COUNT requires us to
   // place R_*_RELATIVE first. SymIndex is to improve locality, while r_offset
   // is to make results easier to read.
   parallelSort(relativeRelocs.begin(), relativeRelocs.end(),
                [](auto &a, auto &b) { return a.r_offset < b.r_offset; });
   // Non-relative relocations are few, so don't bother with parallelSort.
-  if (combreloc)
-    llvm::sort(relocs.begin(), irelative, [](auto &a, auto &b) {
+  if (combreloc) {
+    auto cmp = [](auto &a, auto &b) {
       return std::tie(a.r_sym, a.r_offset) < std::tie(b.r_sym, b.r_offset);
-    });
+    };
+    llvm::sort(relocs.begin(), dlsEnd, cmp);
+    llvm::sort(dlsEnd, irelative, cmp);
+  }
 }
 
 RelocationSection::RelocationSection(Ctx &ctx, StringRef name, bool combreloc,
@@ -1714,11 +1730,14 @@ bool AndroidPackedRelocationSection::updateAllocSize(Ctx &ctx) {
     r.r_addend = ctx.arg.is64 ? addend : int32_t(addend);
     return r;
   };
-  std::vector<Elf_Rela> relatives, nonRelatives;
+  // R_*_DLS_RELATIVE relocations are encoded ahead of the other non-relative
+  // relocations, for the reason given in computeRels.
+  std::vector<Elf_Rela> relatives, dlsRelatives, nonRelatives;
   for (const DynamicReloc &rel : relativeRelocs)
     relatives.push_back(makeRela(rel));
   for (const DynamicReloc &rel : relocs)
-    nonRelatives.push_back(makeRela(rel));
+    (isDlsRelativeRel(ctx, rel.type) ? dlsRelatives : nonRelatives)
+        .push_back(makeRela(rel));
 
   llvm::sort(relatives, [](const Elf_Rela &a, const Elf_Rela &b) {
     return a.r_offset < b.r_offset;
@@ -1839,6 +1858,25 @@ bool AndroidPackedRelocationSection::updateAllocSize(Ctx &ctx) {
     for (Elf_Rela &r : ungroupedRelatives) {
       add(r.r_offset - offset);
       offset = r.r_offset;
+      if (ctx.arg.isRela) {
+        add(r.r_addend - addend);
+        addend = r.r_addend;
+      }
+    }
+  }
+
+  // Then the R_*_DLS_RELATIVE relocations, ahead of everything that may run
+  // an IFUNC resolver.
+  if (!dlsRelatives.empty()) {
+    llvm::sort(dlsRelatives, [](const Elf_Rela &a, const Elf_Rela &b) {
+      return a.r_offset < b.r_offset;
+    });
+    add(dlsRelatives.size());
+    add(hasAddendIfRela);
+    for (Elf_Rela &r : dlsRelatives) {
+      add(r.r_offset - offset);
+      offset = r.r_offset;
+      add(r.r_info);
       if (ctx.arg.isRela) {
         add(r.r_addend - addend);
         addend = r.r_addend;

@@ -1061,6 +1061,17 @@ public:
   void setPIELevel(PIELevel::Level PL);
 /// @}
 
+  /// @name Utility functions for querying and setting Dynamically Linked
+  /// Storage
+  /// @{
+
+  /// Returns true if Dynamically Linked Storage (SHF_DLS) is enabled.
+  bool getDls() const;
+
+  /// Set whether Dynamically Linked Storage (SHF_DLS) is enabled.
+  void setDls(bool Dls = true);
+  /// @}
+
   /// @}
   /// @name Utility function for querying and setting code model
   /// @{

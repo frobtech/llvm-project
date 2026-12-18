@@ -683,6 +683,36 @@ void Module::setPIELevel(PIELevel::Level PL) {
   addModuleFlag(ModFlagBehavior::Max, "PIE Level", PL);
 }
 
+bool Module::getDls() const {
+  if (const auto *Val =
+          mdconst::dyn_extract_or_null<ConstantInt>(getModuleFlag("dls")))
+    return Val->getZExtValue() != 0;
+  return false;
+}
+
+void Module::setDls(bool Dls) {
+  if (Dls) {
+    setModuleFlag(ModFlagBehavior::Error, "dls", uint32_t(1));
+    return;
+  }
+  NamedMDNode *ModFlags = getModuleFlagsMetadata();
+  if (!ModFlags)
+    return;
+  SmallVector<MDNode *, 8> Kept;
+  bool Removed = false;
+  for (MDNode *Flag : ModFlags->operands()) {
+    if (cast<MDString>(Flag->getOperand(1))->getString() == "dls")
+      Removed = true;
+    else
+      Kept.push_back(Flag);
+  }
+  if (!Removed)
+    return;
+  ModFlags->clearOperands();
+  for (MDNode *Flag : Kept)
+    ModFlags->addOperand(Flag);
+}
+
 std::optional<CodeModel::Model> Module::getCodeModel() const {
   auto *Val = cast_or_null<ConstantAsMetadata>(getModuleFlag("Code Model"));
 

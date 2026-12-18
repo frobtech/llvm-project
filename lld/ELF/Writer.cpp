@@ -1605,6 +1605,8 @@ void Writer::finalizeAddressDependentContent() {
       changed |= ctx.in.relrDyn->updateAllocSize(ctx);
     if (ctx.in.relrAuthDyn)
       changed |= ctx.in.relrAuthDyn->updateAllocSize(ctx);
+    if (ctx.in.dlsRelrDyn)
+      changed |= ctx.in.dlsRelrDyn->updateAllocSize(ctx);
     if (ctx.in.dynamic && ctx.in.dynamic->getParent()) {
       size_t oldSize = ctx.in.dynamic->getSize();
       finalizeSynthetic(ctx, ctx.in.dynamic.get());
@@ -2052,6 +2054,26 @@ void Writer::finalizeSections() {
     ctx.in.mipsGot->build();
 
   removeUnusedSyntheticSections(ctx);
+  if (ctx.in.dlsRelrDyn && ctx.in.dlsRelrDyn->isNeeded()) {
+    if (OutputSection *osec = ctx.in.dlsRelrDyn->getParent()) {
+      bool foundErr = false;
+      for (SectionCommand *cmd : osec->commands) {
+        auto *isd = dyn_cast<InputSectionDescription>(cmd);
+        if (!isd)
+          continue;
+        for (InputSection *isec : isd->sections) {
+          if (isec != ctx.in.dlsRelrDyn.get()) {
+            Err(ctx) << "cannot merge " << ctx.in.dlsRelrDyn->name() << " with "
+                     << isec->name() << " in output section " << osec->name;
+            foundErr = true;
+            break;
+          }
+        }
+        if (foundErr)
+          break;
+      }
+    }
+  }
   ctx.script->diagnoseOrphanHandling();
   ctx.script->diagnoseMissingSGSectionAddress();
 
@@ -2169,6 +2191,7 @@ void Writer::finalizeSections() {
     finalizeSynthetic(ctx, ctx.in.relaDyn.get());
     finalizeSynthetic(ctx, ctx.in.relrDyn.get());
     finalizeSynthetic(ctx, ctx.in.relrAuthDyn.get());
+    finalizeSynthetic(ctx, ctx.in.dlsRelrDyn.get());
 
     finalizeSynthetic(ctx, ctx.in.dynSymTab.get());
     finalizeSynthetic(ctx, ctx.in.gnuHashTab.get());

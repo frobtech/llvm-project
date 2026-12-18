@@ -929,8 +929,12 @@ segment.
 Preserve
 .Dv SHF_DLS
 sections, emit
-.Dv PT_DLS ,
-and encode defined DLS symbols with
+.Dv PT_DLS
+and
+.Dv DT_DLS_RELR
+with an unpacked fail-fast
+.Dv R_*_DLS_RELATIVE
+sentinel relocation, and encode defined DLS symbols with
 .Dv SHN_DLS .
 This requires support in the dynamic loader, so it must be requested
 explicitly.
@@ -952,6 +956,14 @@ into
 and
 .Pa .bss
 (default).
+.Pp
+.It Cm dls-no-sentinel
+With
+.Cm dls ,
+omit the unpacked fail-fast
+.Dv R_*_DLS_RELATIVE
+sentinel relocation when all DLS dynamic relocations fit in
+.Dv DT_DLS_RELR .
 .Pp
 .It Cm nosectionheader
 Don't generate the section header table.

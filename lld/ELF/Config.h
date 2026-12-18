@@ -452,6 +452,7 @@ struct Config {
   bool zOrigin;
   bool zPacPlt;
   bool zDls = false;
+  bool zDlsNoSentinel = false;
   bool zRelro;
   bool noDynamicLinker = false;
   bool zRodynamic;
@@ -624,6 +625,7 @@ struct InStruct {
   std::unique_ptr<RelocationSection> relaPlt;
   std::unique_ptr<RelrSection> relrAuthDyn;
   std::unique_ptr<RelrSection> relrDyn;
+  std::unique_ptr<RelrSection> dlsRelrDyn;
   std::unique_ptr<RelroPaddingSection> relroPadding;
   std::unique_ptr<StringTableSection> dynStrTab;
   std::unique_ptr<SymbolTableBaseSection> dynSymTab;

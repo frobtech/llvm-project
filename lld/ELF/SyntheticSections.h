@@ -105,6 +105,7 @@ public:
   void addTlsDescAuthEntry(const Symbol &sym);
   bool addDynTlsEntry(const Symbol &sym);
   bool addTlsIndex();
+  uint64_t addDlsSentinelEntry();
   uint32_t getTlsDescOffset(const Symbol &sym) const;
   uint64_t getTlsDescAddr(const Symbol &sym) const;
   uint64_t getGlobalDynAddr(const Symbol &b) const;
@@ -570,13 +571,15 @@ struct RelativeReloc {
   size_t relocIdx;
 };
 
+enum class RelrKind { Standard, AArch64Auth, Dls };
+
 // RelrSection is used to encode offsets for relative relocations.
 // Proposal for adding SHT_RELR sections to generic-abi is here:
 //   https://groups.google.com/forum/#!topic/generic-abi/bX460iggiKg
 // For more details, see the comment in RelrSection::updateAllocSize(Ctx &ctx).
 class RelrSection final : public SyntheticSection {
 public:
-  RelrSection(Ctx &, unsigned concurrency, bool isAArch64Auth = false);
+  RelrSection(Ctx &, unsigned concurrency, RelrKind kind = RelrKind::Standard);
   /// Add a relative dynamic relocation that uses the target address of \p sym
   /// (i.e. InputSection::getRelocTargetVA()) + \p addend as the addend.
   template <bool concurrent = false>

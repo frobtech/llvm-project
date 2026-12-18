@@ -37,9 +37,9 @@
 # NAMES-NOT:  .dls
 
 ## -z dls keeps them.
-# RUN: ld.lld -shared -z dls %t.o -o %t.dls.so
+# RUN: ld.lld -shared -z dls -z dls-no-sentinel %t.o -o %t.dls.so
 # RUN: llvm-readelf -S -l %t.dls.so | FileCheck %s --check-prefix=DLS
-# RUN: ld.lld -shared -z nodls -z dls %t.o -o %t.dls2.so
+# RUN: ld.lld -shared -z nodls -z dls -z dls-no-sentinel %t.o -o %t.dls2.so
 # RUN: cmp %t.dls.so %t.dls2.so
 
 # DLS: .dlsdata PROGBITS {{.*}} WAP

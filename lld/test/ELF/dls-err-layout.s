@@ -66,48 +66,53 @@
 
 ## 9. Linker script contiguity, PROGBITS-before-NOBITS ordering, and
 ## deduplicated missing-PHDR error.
-# RUN: not ld.lld -z dls -shared -T %t/rev.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=REV
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/rev.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=REV
 # REV: error: PROGBITS SHF_DLS section .dlsdata cannot follow NOBITS SHF_DLS section
 
-# RUN: not ld.lld -z dls -shared -T %t/split.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPLIT
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/split.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPLIT
 # SPLIT: error: SHF_DLS output sections must be contiguous; non-SHF_DLS section .data precedes .dlsbss
 
-# RUN: not ld.lld -z dls -shared -T %t/nophdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOPHDR
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/nophdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOPHDR
 # NOPHDR: error: PT_DLS segment must cover all SHF_DLS output sections
 
-# RUN: not ld.lld -z dls -shared --no-check-sections -T %t/nophdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOPHDR-SYM
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared --no-check-sections -T %t/nophdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOPHDR-SYM
 # NOPHDR-SYM:     error: {{.*}} has an SHF_DLS symbol but doesn't have a PT_DLS segment
 # NOPHDR-SYM-NOT: has an SHF_DLS symbol
 
 ## 10. SHN_DLS symbol in ET_REL input is rejected.
 # RUN: yaml2obj %t/etrel-shn-dls.yaml -o %t/etrel-shn.o
-# RUN: not ld.lld -z dls -shared %t/etrel-shn.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=ETREL
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared %t/etrel-shn.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=ETREL
 # ETREL: error: {{.*}}: SHN_DLS is not allowed in relocatable object
 
 ## 11. Linker-script PHDRS errors (duplicate PT_DLS, omitted PT_DLS with
 ## anonymous .dlsdata, writable PT_DLS FLAGS(6), empty PT_DLS) and --omagic.
-# RUN: not ld.lld -z dls -shared -T %t/dup-phdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=DUPPHDR
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/dup-phdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=DUPPHDR
 # DUPPHDR: error: at most one PT_DLS program header is allowed
 
 # RUN: llvm-mc -filetype=obj -triple=x86_64 %t/anon-dls.s -o %t/anon-dls.o
-# RUN: not ld.lld -z dls -shared -T %t/nophdr.lds %t/anon-dls.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=ANONNOPHDR
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/nophdr.lds %t/anon-dls.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=ANONNOPHDR
 # ANONNOPHDR: error: PT_DLS segment must cover all SHF_DLS output sections
 
-# RUN: not ld.lld -z dls -shared -T %t/rw-dls-phdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=RWDLSPHDR
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/rw-dls-phdr.lds %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=RWDLSPHDR
 # RWDLSPHDR: error: PT_DLS segment flags must be PF_R
 
 # RUN: llvm-mc -filetype=obj -triple=x86_64 %t/no-dls.s -o %t/no-dls.o
-# RUN: not ld.lld -z dls -shared -T %t/empty-dls-phdr.lds %t/no-dls.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTYPHDR
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared -T %t/empty-dls-phdr.lds %t/no-dls.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTYPHDR
 # EMPTYPHDR: error: PT_DLS segment must have non-zero size and cover SHF_DLS output sections
 
-# RUN: not ld.lld -z dls -shared --omagic %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=OMAGIC
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared --omagic %t/valid.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=OMAGIC
 # OMAGIC: error: PT_DLS initialization image must reside in a single read-only PT_LOAD segment
 
 ## 12. Forbidden symbol types (STT_FUNC, STT_TLS) defined in SHF_DLS sections.
 # RUN: llvm-mc -filetype=obj -triple=x86_64 %t/bad-symtype.s -o %t/bad-symtype.o
-# RUN: not ld.lld -z dls -shared %t/bad-symtype.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=BADSYMTYPE
+# RUN: not ld.lld -z dls -z dls-no-sentinel -shared %t/bad-symtype.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=BADSYMTYPE
 # BADSYMTYPE-DAG: error: {{.*}}: invalid symbol type for SHN_DLS symbol: bad_func
 # BADSYMTYPE-DAG: error: {{.*}}: invalid symbol type for SHN_DLS symbol: bad_tls
+
+## 13. Discarded SHF_DLS sections under --gc-sections do not trigger false
+## .relr.dls.dyn merge errors.
+# RUN: llvm-mc -filetype=obj -triple=x86_64 %t/gc-dead-dls.s -o %t/gc-dead-dls.o
+# RUN: ld.lld -z dls -shared --gc-sections --pack-dyn-relocs=relr -T %t/relr-merge.lds %t/gc-dead-dls.o -o /dev/null
 
 #--- merge-mismatch.s
 .section .custom,"awD",@progbits
@@ -361,3 +366,31 @@ bad_func:
 .type bad_tls, @tls_object
 bad_tls:
   .long 2
+
+#--- relr-merge.lds
+SECTIONS {
+  .relr.dyn : { *(.relr.d*) }
+  .dlsdata : { *(.dlsdata) }
+  .dlsbss : { *(.dlsbss) }
+  .text : { *(.text) }
+  .got : { *(.got) }
+  .data : { *(.data) }
+  .dynamic : { *(.dynamic) }
+}
+
+#--- gc-dead-dls.s
+.text
+.globl live_fn
+live_fn:
+  ret
+
+.section .data,"aw",@progbits
+.balign 8
+.globl live_ptr
+live_ptr:
+  .quad live_fn
+
+.section .dlsdata.dead,"awD",@progbits
+.balign 8
+dead_dls:
+  .quad dead_dls

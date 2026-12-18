@@ -377,6 +377,16 @@ public:
 
 FunctionPass *createX86InsertX87WaitLegacyPass();
 
+/// Emit DLS GOT relaxation markers and @DLS displacement relocations.
+class X86DlsGotRelaxationPass
+    : public OptionalPassInfoMixin<X86DlsGotRelaxationPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+};
+
+FunctionPass *createX86DlsGotRelaxationLegacyPass();
+
 /// This pass optimizes arithmetic based on knowledge that is only used by
 /// a reduction sequence and is therefore safe to reassociate in interesting
 /// ways.
@@ -552,6 +562,7 @@ void initializeX86AvoidTrailingCallLegacyPassPass(PassRegistry &);
 void initializeX86CallFrameOptimizationLegacyPass(PassRegistry &);
 void initializeX86CmovConversionLegacyPass(PassRegistry &);
 void initializeX86DAGToDAGISelLegacyPass(PassRegistry &);
+void initializeX86DlsGotRelaxationLegacyPass(PassRegistry &);
 void initializeX86DomainReassignmentLegacyPass(PassRegistry &);
 void initializeX86DynAllocaExpanderLegacyPass(PassRegistry &);
 void initializeX86ExpandPseudoLegacyPass(PassRegistry &);

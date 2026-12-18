@@ -487,6 +487,9 @@ enum TOF {
   /// reference is actually to the ".refptr.FOO" symbol.  This is used for
   /// stub symbols on windows.
   MO_COFFSTUB,
+  /// MO_DLS - On a marker symbol operand this indicates a DLS relaxation
+  /// displacement offset (@DLS).
+  MO_DLS,
 };
 
 enum : uint64_t {

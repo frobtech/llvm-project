@@ -55,6 +55,7 @@ X86::X86(Ctx &ctx) : TargetInfo(ctx) {
   pltRel = R_386_JUMP_SLOT;
   iRelativeRel = R_386_IRELATIVE;
   relativeRel = R_386_RELATIVE;
+  dlsRelativeRel = R_386_DLS_RELATIVE;
   symbolicRel = R_386_32;
   tlsDescRel = R_386_TLS_DESC;
   tlsGotRel = R_386_TLS_TPOFF;
@@ -313,6 +314,7 @@ int64_t X86::getImplicitAddend(const uint8_t *buf, RelType type) const {
   case R_386_PC32:
   case R_386_PLT32:
   case R_386_RELATIVE:
+  case R_386_DLS_RELATIVE:
   case R_386_TLS_GOTDESC:
   case R_386_TLS_DESC_CALL:
   case R_386_TLS_DTPMOD32:
@@ -380,6 +382,7 @@ void X86::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
   case R_386_PC32:
   case R_386_PLT32:
   case R_386_RELATIVE:
+  case R_386_DLS_RELATIVE:
   case R_386_TLS_GOTDESC:
   case R_386_TLS_DESC_CALL:
   case R_386_TLS_DTPMOD32:

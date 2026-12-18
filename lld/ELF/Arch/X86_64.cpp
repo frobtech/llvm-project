@@ -70,6 +70,7 @@ X86_64::X86_64(Ctx &ctx) : TargetInfo(ctx) {
   gotRel = R_X86_64_GLOB_DAT;
   pltRel = R_X86_64_JUMP_SLOT;
   relativeRel = R_X86_64_RELATIVE;
+  dlsRelativeRel = R_X86_64_DLS_RELATIVE;
   iRelativeRel = R_X86_64_IRELATIVE;
   symbolicRel = ctx.arg.is64 ? R_X86_64_64 : R_X86_64_32;
   tlsDescRel = R_X86_64_TLSDESC;
@@ -1192,6 +1193,7 @@ int64_t X86_64::getImplicitAddend(const uint8_t *buf, RelType type) const {
   case R_X86_64_PLTOFF64:
   case R_X86_64_IRELATIVE:
   case R_X86_64_RELATIVE:
+  case R_X86_64_DLS_RELATIVE:
     return read64le(buf);
   case R_X86_64_TLSDESC:
     return read64le(buf + 8);

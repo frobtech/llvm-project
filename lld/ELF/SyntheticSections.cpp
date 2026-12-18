@@ -1570,7 +1570,10 @@ void DynamicReloc::finalize(Ctx &ctx, SymbolTableBaseSection *symt) {
 }
 
 static bool isDlsRelativeRel(Ctx &ctx, RelType type) {
-  return ctx.target->dlsRelativeRel != 0 && type == ctx.target->dlsRelativeRel;
+  return ctx.target->dlsRelativeRel != 0 &&
+         (type == ctx.target->dlsRelativeRel ||
+          (ctx.arg.emachine == EM_AARCH64 &&
+           type == R_AARCH64_AUTH_DLS_RELATIVE));
 }
 
 void RelocationBaseSection::computeRels() {

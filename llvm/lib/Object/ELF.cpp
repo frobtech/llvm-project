@@ -271,6 +271,8 @@ uint32_t llvm::object::getELFDlsRelativeRelocationType(uint32_t Machine) {
   case ELF::EM_386:
   case ELF::EM_IAMCU:
     return ELF::R_386_DLS_RELATIVE;
+  case ELF::EM_AARCH64:
+    return ELF::R_AARCH64_DLS_RELATIVE;
   default:
     break;
   }

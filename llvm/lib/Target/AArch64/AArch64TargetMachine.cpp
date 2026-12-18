@@ -73,6 +73,7 @@ LLVMInitializeAArch64Target() {
   initializeAArch64A53Fix835769LegacyPass(PR);
   initializeAArch64A57FPLoadBalancingLegacyPass(PR);
   initializeAArch64CodeLayoutOptPass(PR);
+  initializeAArch64DlsGotRelaxationLegacyPass(PR);
   initializeAArch64AdvSIMDScalarLegacyPass(PR);
   initializeAArch64AsmPrinterPass(PR);
   initializeAArch64BranchTargetsLegacyPass(PR);
@@ -792,6 +793,11 @@ void AArch64PassConfig::addPreEmitPass() {
   // final MI stream.
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createAArch64CodeLayoutOptPass());
+
+  if (TM->getTargetTriple().isOSBinFormatELF() &&
+      TM->getProgramPointerSize() == 8 &&
+      TM->getRelocationModel() == Reloc::PIC_)
+    addPass(createAArch64DlsGotRelaxationPass());
 }
 
 void AArch64PassConfig::addPostBBSections() {

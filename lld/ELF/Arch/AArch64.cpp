@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "DlsRelax.h"
 #include "InputFiles.h"
 #include "OutputSections.h"
 #include "RelocScan.h"
@@ -84,6 +85,7 @@ public:
   void scanSection(InputSection &sec, unsigned shard) override {
     elf::scanSection1(*this, sec, shard);
   }
+  const DlsRelaxHooks *getDlsRelaxHooks() const override;
   bool needsThunk(RelExpr expr, RelType type, const InputFile *file,
                   uint64_t branchAddr, const Symbol &s,
                   int64_t a) const override;
@@ -311,6 +313,14 @@ void AArch64::scanSectionImpl(InputSection &sec, ArrayRef<ELF64LE::Rela> rels,
     case R_AARCH64_GOT_LD_PREL19:
       expr = R_GOT_PC;
       break;
+    // Defer DLS GOT relaxation relocations to DlsRelax so candidate symbols do
+    // not prematurely allocate individual GOT entries before anchor sharing or
+    // non-DLS PC-relative folding runs.
+    case R_AARCH64_DLS_GOT_LO12:
+    case R_AARCH64_DLS_LDST12:
+    case R_AARCH64_DLS_ADD12:
+      sec.addReloc({R_DLS_RELAX, type, offset, addend, &sym});
+      continue;
 
     // AUTH GOT relocations. Handle flags here, as rs.process assumes R_GOT is a
     // normal non-AUTH GOT entry.
@@ -487,7 +497,23 @@ int64_t AArch64::getImplicitAddend(const uint8_t *buf, RelType type) const {
     // immediate can optionally be shifted left by 12 bits, but this
     // relocation is intended for the case where it is not.
   case R_AARCH64_ADD_ABS_LO12_NC:
+  case R_AARCH64_DLS_ADD12:
     return SignExtend64<12>(getBits(read32le(buf), 10, 21));
+    // R_AARCH64_DLS_GOT_LO12 operates on a 64-bit unsigned-immediate LDR
+    // instruction whose 12-bit immediate is scaled by 8 bytes.
+  case R_AARCH64_DLS_GOT_LO12:
+    return getBits(read32le(buf), 10, 21) << 3;
+    // R_AARCH64_DLS_LDST12 operates on any unsigned-immediate load or store
+    // instruction; the access scale is 1 << size except for 128-bit SIMD
+    // accesses, which are encoded with V=1, size=0, opc1=1 (shift 4).
+  case R_AARCH64_DLS_LDST12: {
+    uint32_t insn = read32le(buf);
+    uint32_t size = insn >> 30;
+    bool isSimd = (insn >> 26) & 1;
+    bool opc1 = (insn >> 23) & 1;
+    unsigned shift = (isSimd && size == 0 && opc1) ? 4 : size;
+    return getBits(insn, 10, 21) << shift;
+  }
 
     // R_AARCH64_ADR_PREL_LO21 operates on an ADR instruction, whose
     // 21-bit immediate is split between two bits high up in the word
@@ -1150,6 +1176,9 @@ static bool needsGotForMemtag(const Relocation &rel) {
   return rel.sym->isTagged() && needsGot(rel.expr);
 }
 
+static void applyAArch64PatchDlsRelax(Ctx &ctx, InputSection &sec,
+                                      uint8_t *buf);
+
 void AArch64::relocateAlloc(InputSection &sec, uint8_t *buf) const {
   uint64_t secAddr = sec.getOutputSection()->addr + sec.outSecOff;
   const ArrayRef<Relocation> relocs = sec.relocs();
@@ -1215,6 +1244,688 @@ void AArch64::relocateAlloc(InputSection &sec, uint8_t *buf) const {
 
     relocate(loc, rel, val);
   }
+  // Apply DLS relaxation after standard relocations so unrelaxed/anchor ADRP
+  // instructions have already been relocated, and then patch any instructions
+  // relocated into synthetic .text.patch thunks by Cortex-A53 erratum 843419.
+  if (ctx.dlsRelax) {
+    applyDlsRelaxations(ctx, sec, buf);
+    applyAArch64PatchDlsRelax(ctx, sec, buf);
+  }
+}
+
+// AArch64 Dynamically Linked Storage (DLS) GOT relaxation.
+//
+// The compiler emits a two-level marker tree for each relaxable PIC GOT access
+// to a DLS candidate global:
+//
+//   .dls_got_page*:
+//     adrp Xpage, :got:target                   // R_AARCH64_ADR_GOT_PAGE
+//   .dls_got_load*:
+//     ldr  Xptr, [Xpage, :dls_got_lo12:.dls_got_page*]
+//                                               // R_AARCH64_DLS_GOT_LO12
+//     ...
+//     ldr/str Rt, [Xptr, :dls_lo12:.dls_got_load* + off]
+//                                               // R_AARCH64_DLS_LDST12
+//     add     Xd, Xptr, :dls_lo12:.dls_got_load* + off
+//                                               // R_AARCH64_DLS_ADD12
+//
+// Multiple GOT loads may share one .dls_got_page* ADRP, and each load may feed
+// multiple dependent unsigned-immediate load/store or unshifted ADD users (or a
+// single materialized self-ADD when the loaded pointer escapes).
+//
+// Depending on the target symbol and link mode, DlsRelax assigns each tree one
+// of three modes:
+//   - UnrelaxedGot: Keep GOT[target] with delta = 0.
+//   - DlsAnchor: Share a synthesized GOT[anchor_k] across nearby SHF_DLS
+//     symbols and fold delta = off(target) - off(anchor_k) into each dependent
+//     instruction. The anchor search spans up to 4095 * 16 bytes (~64 KiB, the
+//     maximum 128-bit scaled unsigned immediate), while per-use checks enforce
+//     each instruction's actual access scale (4095 bytes unscaled for ADD and
+//     byte accesses, up to 4095 * 16 for 128-bit SIMD accesses).
+//   - NonDlsZeroGot: Eliminate the GOT entry for non-SHF_DLS local definitions
+//     by either folding directly onto a rewritten ADRP at the load site
+//     (primary folding) or materializing `adrp + add` (secondary fallback).
+//
+// DlsDepUse::targetInfo stores the log2 byte access scale (0..4 for 1/2/4/8/16
+// byte R_AARCH64_DLS_LDST12 instructions, and 0 for R_AARCH64_DLS_ADD12).
+namespace {
+// Returns the 4 KiB page base address used by AArch64 ADRP instructions.
+uint64_t dlsGetAArch64Page(uint64_t p) { return p & ~uint64_t(0xfff); }
+
+// Writes a 12-bit unsigned immediate into bits [21:10] (imm12) of an AArch64
+// ADD (immediate) or unsigned-immediate LDR/STR instruction.
+void writeAArch64Imm12(uint8_t *loc, uint64_t imm12) {
+  uint32_t insn = read32le(loc) & ~(uint32_t(0xfff) << 10);
+  write32le(loc, insn | ((uint32_t(imm12) & 0xfff) << 10));
+}
+
+// Writes the 21-bit signed page delta (already shifted right by 12) into an
+// AArch64 ADRP instruction's split immediate fields: immlo in bits [30:29] and
+// immhi in bits [23:5].
+void writeAArch64AdrpImm(uint8_t *loc, uint64_t pageDeltaShifted) {
+  uint32_t immLo = (pageDeltaShifted & 0x3) << 29;
+  uint32_t immHi = (pageDeltaShifted & 0x1ffffc) << 3;
+  uint32_t mask = (0x3u << 29) | (0x1ffffcu << 3);
+  write32le(loc, (read32le(loc) & ~mask) | immLo | immHi);
+}
+
+// Validates that `insn` is an AArch64 unsigned-immediate load/store and
+// extracts its log2 byte access scale into `scaleShiftOut` (0..4).
+//
+// Unsigned-immediate loads and stores have fixed bits [29:27]=111, [25:24]=01
+// (mask 0x3b000000 == 0x39000000). The access width is determined by `size`
+// (bits [31:30]), `V` (bit 26, SIMD/FP), and `opc[1]` (bit 23):
+//   - Scalar or 8/16/32/64-bit SIMD/FP: scaleShift = size (0..3).
+//   - 128-bit Q-register SIMD/FP: V=1, size=0, opc1=1 -> scaleShift = 4.
+//   - V=1, size!=0, opc1=1 is unallocated and rejected.
+bool decodeAArch64LdstScaleShift(Ctx &ctx, InputSection &sec, uint64_t off,
+                                 uint32_t insn, uint8_t &scaleShiftOut) {
+  if ((insn & 0x3b000000u) != 0x39000000u) {
+    Err(ctx) << sec.getLocation(off)
+             << ": R_AARCH64_DLS_LDST12 must be used on an unsigned-immediate "
+                "load or store instruction";
+    return false;
+  }
+  uint32_t size = insn >> 30;
+  bool isSimd = (insn >> 26) & 1;
+  bool opc1 = (insn >> 23) & 1;
+  if (isSimd && size != 0 && opc1) {
+    Err(ctx) << sec.getLocation(off)
+             << ": invalid SIMD load/store encoding for R_AARCH64_DLS_LDST12";
+    return false;
+  }
+  scaleShiftOut =
+      (isSimd && size == 0 && opc1) ? 4 : static_cast<uint8_t>(size);
+  return true;
+}
+
+class AArch64DlsRelaxHooks final : public DlsRelaxHooks {
+public:
+  // Maximum byte span reachable by any AArch64 unsigned-immediate load/store
+  // (12-bit immediate scaled by 16 bytes for 128-bit Q-register accesses).
+  // Tighter per-instruction limits are enforced in canDepUseDlsDelta.
+  AArch64DlsRelaxHooks() { anchorMaxSpan = uint64_t(4095) * 16; }
+
+  // Discovers and validates all DLS relaxation trees in `sec`.
+  //
+  // Performs three scans over `sec.relocs()`:
+  //   1. Index R_AARCH64_ADR_GOT_PAGE relocations by offset and record symbols
+  //      with unmarked R_AARCH64_LD64_GOT_LO12_NC relocations in this section.
+  //   2. Match R_AARCH64_DLS_GOT_LO12 loads to their root ADRP via the local
+  //      .dls_got_page* marker symbol, creating one DlsGroupTree per ADRP.
+  //   3. Attach R_AARCH64_DLS_ADD12 and R_AARCH64_DLS_LDST12 dependent users to
+  //      their parent load node via the local .dls_got_load* marker symbol.
+  void buildSectionGroups(Ctx &ctx, InputSection &sec, size_t secIdx,
+                          DlsRelaxState &state) const override {
+    MutableArrayRef<Relocation> relocs = sec.relocs();
+    ArrayRef<uint8_t> data = sec.content();
+
+    // Map ADRP offsets to relocation indices for O(1) marker lookup, and track
+    // symbols that also have unmarked GOT_LO12 relocations in this section (an
+    // unmarked load could share the same ADRP page register, making it unsafe
+    // to rewrite that ADRP).
+    DenseMap<uint64_t, size_t> adrpRelAtOff;
+    DenseSet<const Symbol *> hasUnmarkedGotLo12;
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      if (relocs[i].type == R_AARCH64_ADR_GOT_PAGE)
+        adrpRelAtOff.try_emplace(relocs[i].offset, i);
+      else if (relocs[i].type == R_AARCH64_LD64_GOT_LO12_NC)
+        hasUnmarkedGotLo12.insert(relocs[i].sym);
+    }
+
+    DenseMap<size_t, uint32_t> treeForAdrpIdx;
+    DenseMap<uint64_t, std::pair<uint32_t, uint32_t>> loadNodeAtOff;
+
+    // Pass 1: Resolve R_AARCH64_DLS_GOT_LO12 instructions to their root ADRP.
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      Relocation &rel = relocs[i];
+      if (rel.expr != R_DLS_RELAX || rel.type != R_AARCH64_DLS_GOT_LO12)
+        continue;
+      // Clear expr so the generic relocation loop does not process this slot;
+      // applyGotOrAnchorGroup / applyNonDlsZeroGotGroup will patch it later.
+      rel.expr = R_NONE;
+
+      if (!ctx.arg.is64) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 is not supported in ILP32";
+        continue;
+      }
+      if (rel.offset + 4 > data.size()) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 offset is out of bounds";
+        continue;
+      }
+      if (rel.addend != 0) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 must have zero addend";
+        continue;
+      }
+      // Require 64-bit unsigned-immediate LDR Xt, [Xn, #imm]:
+      // bits [31:22] = 1111100101 (0xf9400000).
+      uint32_t ldrInsn = read32le(data.data() + rel.offset);
+      if ((ldrInsn & 0xffc00000u) != 0xf9400000u) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 must be used on a 64-bit "
+                    "unsigned-immediate LDR instruction";
+        continue;
+      }
+
+      auto *pageSym = dyn_cast_or_null<Defined>(rel.sym);
+      if (!pageSym || !pageSym->isLocal() || pageSym->section != &sec) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 must reference a local marker "
+                    "symbol in the same section";
+        continue;
+      }
+      uint64_t pageOff = pageSym->value;
+      auto adrpIt = adrpRelAtOff.find(pageOff);
+      if (adrpIt == adrpRelAtOff.end() || pageOff + 4 > data.size()) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 target '" << pageSym
+                 << "' does not have an R_AARCH64_ADR_GOT_PAGE relocation";
+        continue;
+      }
+      // Verify the target instruction is ADRP (bits [31]=1, [28:24]=10000,
+      // mask 0x9f000000 == 0x90000000), neither Rd_page nor Rt_ldr is XZR/SP
+      // (register 31), and LDR's base register Rn matches ADRP's Rd.
+      uint32_t adrpInsn = read32le(data.data() + pageOff);
+      uint8_t rdPage = adrpInsn & 0x1fu;
+      uint8_t rnLdr = (ldrInsn >> 5) & 0x1fu;
+      uint8_t rtLdr = ldrInsn & 0x1fu;
+      if ((adrpInsn & 0x9f000000u) != 0x90000000u || rdPage == 31 ||
+          rtLdr == 31 || rnLdr != rdPage) {
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << ": R_AARCH64_DLS_GOT_LO12 base register does not match "
+                    "target ADRP instruction";
+        continue;
+      }
+
+      size_t adrpIdx = adrpIt->second;
+      const Relocation &adrpRel = relocs[adrpIdx];
+      auto [tIt, inserted] = treeForAdrpIdx.try_emplace(adrpIdx, 0);
+      if (inserted) {
+        uint32_t treeIdx = state.trees.size();
+        tIt->second = treeIdx;
+
+        DlsGroupTree tree;
+        tree.sec = &sec;
+        tree.secOrderIdx = secIdx;
+        tree.rootRelocIdx = adrpIdx;
+        tree.origRootExpr = adrpRel.expr;
+        tree.target = adrpRel.sym;
+        tree.gotAddend = adrpRel.addend;
+        tree.rootReg = rdPage;
+        tree.gotSym = adrpRel.sym;
+        if (hasUnmarkedGotLo12.contains(adrpRel.sym))
+          tree.eligible = false;
+
+        state.trees.push_back(std::move(tree));
+        state.secTrees[&sec].push_back(treeIdx);
+      }
+
+      uint32_t treeIdx = tIt->second;
+      DlsGroupTree &tree = state.trees[treeIdx];
+      uint32_t loadNodeIdx = tree.loads.size();
+      DlsLoadNode load;
+      load.labelOff = rel.offset;
+      load.loadRelocIdx = i;
+      load.origLoadExpr = R_NONE;
+      load.rPtr = rtLdr;
+      tree.loads.push_back(std::move(load));
+      loadNodeAtOff.try_emplace(rel.offset, treeIdx, loadNodeIdx);
+    }
+
+    // Pass 2: Attach dependent R_AARCH64_DLS_ADD12 and R_AARCH64_DLS_LDST12
+    // instructions to their parent GOT load node.
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      Relocation &dep = relocs[i];
+      if (dep.expr != R_DLS_RELAX)
+        continue;
+      dep.expr = R_NONE;
+
+      if (!ctx.arg.is64) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " is not supported in ILP32";
+        continue;
+      }
+      if (dep.offset + 4 > data.size()) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " offset is out of bounds";
+        continue;
+      }
+      auto *loadSym = dyn_cast_or_null<Defined>(dep.sym);
+      if (!loadSym || !loadSym->isLocal() || loadSym->section != &sec) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " must reference a local marker symbol in the same section";
+        continue;
+      }
+      auto lIt = loadNodeAtOff.find(loadSym->value);
+      if (lIt == loadNodeAtOff.end()) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " target '" << loadSym
+                 << "' does not have a valid R_AARCH64_DLS_GOT_LO12 load";
+        continue;
+      }
+      if (!isInt<32>(dep.addend)) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " addend out of range: " << dep.addend;
+        state.trees[lIt->second.first].valid = false;
+        continue;
+      }
+
+      uint32_t insn = read32le(data.data() + dep.offset);
+      uint8_t scaleShift = 0;
+      if (dep.type == R_AARCH64_DLS_ADD12) {
+        // Require unshifted ADD (immediate), 32-bit or 64-bit:
+        // op=0, S=0, bits [28:24]=10001, sh=0 (mask 0x7fc00000 == 0x11000000).
+        if ((insn & 0x7fc00000u) != 0x11000000u) {
+          Err(ctx) << sec.getLocation(dep.offset)
+                   << ": R_AARCH64_DLS_ADD12 must be used on an unshifted ADD "
+                      "(immediate) instruction";
+          state.trees[lIt->second.first].valid = false;
+          continue;
+        }
+      } else if (dep.type == R_AARCH64_DLS_LDST12) {
+        if (!decodeAArch64LdstScaleShift(ctx, sec, dep.offset, insn,
+                                         scaleShift)) {
+          state.trees[lIt->second.first].valid = false;
+          continue;
+        }
+      }
+
+      // Every dependent instruction must consume the exact register defined by
+      // its parent GOT load as Rn (bits [9:5]); invalidate the tree on mismatch
+      // so no partial rewrite is attempted.
+      DlsGroupTree &tree = state.trees[lIt->second.first];
+      uint8_t rn = (insn >> 5) & 0x1fu;
+      if (rn != tree.loads[lIt->second.second].rPtr) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " base register does not match target GOT load destination";
+        tree.valid = false;
+        continue;
+      }
+      tree.loads[lIt->second.second].deps.push_back(
+          {i, dep.type, dep.addend, scaleShift});
+    }
+  }
+
+  // Pre-layout filter deciding whether a non-DLS tree is a plausible candidate
+  // for zero-GOT PC-relative folding before final addresses are known.
+  //
+  // Negative addends are never encodable in unsigned 12-bit immediates. When a
+  // load feeds multiple dependent uses, every addend must also fit in its own
+  // 12-bit scaled field so the secondary `adrp + add` fallback remains viable;
+  // a single-use load with a larger or unaligned addend is still allowed here
+  // because primary folding can point ADRP directly at Page(target + addend)
+  // and check alignment of the final VA in canFoldPrimary.
+  bool canStaticallyFoldNonDls(const DlsGroupTree &tree) const override {
+    for (const DlsLoadNode &load : tree.loads) {
+      for (const DlsDepUse &dep : load.deps) {
+        if (dep.addend < 0)
+          return false;
+        if (dep.type == R_AARCH64_DLS_ADD12) {
+          if (uint64_t(dep.addend) > 4095 && load.deps.size() > 1)
+            return false;
+        } else if (dep.type == R_AARCH64_DLS_LDST12) {
+          uint64_t scale = uint64_t(1) << dep.targetInfo;
+          if ((uint64_t(dep.addend) % scale != 0 ||
+               (uint64_t(dep.addend) >> dep.targetInfo) > 4095) &&
+              load.deps.size() > 1)
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Checks whether `dep.addend + delta` can be encoded in `dep`'s unsigned
+  // 12-bit immediate field without overflow, misalignment, or range violation.
+  // ADD uses an unscaled byte offset in [0, 4095]; LDST12 requires alignment to
+  // `scale = 1 << scaleShift` (1/2/4/8/16 B) and `finalOff / scale <= 4095`.
+  bool canDepUseDlsDelta(const DlsDepUse &dep, int64_t delta) const override {
+    int64_t finalOff = 0;
+    if (llvm::AddOverflow(dep.addend, delta, finalOff))
+      return false;
+    if (finalOff < 0)
+      return false;
+    if (dep.type == R_AARCH64_DLS_ADD12)
+      return uint64_t(finalOff) <= 4095;
+    if (dep.type == R_AARCH64_DLS_LDST12) {
+      uint64_t scale = uint64_t(1) << dep.targetInfo;
+      return (uint64_t(finalOff) % scale == 0) &&
+             (uint64_t(finalOff) >> dep.targetInfo) <= 4095;
+    }
+    return false;
+  }
+
+  // Checks whether a non-DLS tree can use primary zero-GOT folding:
+  //   - Root ADRP becomes `nop`.
+  //   - Each GOT LDR becomes `adrp Rt, Page(target + dep0.addend)`.
+  //   - Each dependent ADD/LDR/STR encodes `(target + dep.addend) & 0xfff`.
+  //
+  // Disabled under --fix-cortex-a53-843419 because synthesizing a new ADRP at
+  // the LDR offset could create an erratum-843419 sequence after erratum
+  // scanning, or execute from a .text.patch thunk at a different PC page.
+  bool canFoldPrimary(Ctx &ctx, const DlsGroupTree &tree, uint64_t secAddr,
+                      uint64_t targetVA) const {
+    if (ctx.arg.fixCortexA53Errata843419)
+      return false;
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    for (const DlsLoadNode &load : tree.loads) {
+      if (load.deps.empty())
+        return false;
+      uint64_t loadVA = secAddr + relocs[load.loadRelocIdx].offset;
+      uint64_t commonPage = dlsGetAArch64Page(targetVA + load.deps[0].addend);
+      // ADRP encodes a signed 21-bit page delta, covering [-4 GiB, +4 GiB)
+      // (a signed 33-bit byte difference).
+      int64_t pageDiff = static_cast<int64_t>(commonPage) -
+                         static_cast<int64_t>(dlsGetAArch64Page(loadVA));
+      if (!isInt<33>(pageDiff))
+        return false;
+      // Every dependent instruction under this load must land on `commonPage`
+      // and have a page offset aligned to its load/store access width.
+      for (const DlsDepUse &dep : load.deps) {
+        uint64_t addr = targetVA + dep.addend;
+        if (dlsGetAArch64Page(addr) != commonPage)
+          return false;
+        if (dep.type == R_AARCH64_DLS_LDST12) {
+          uint64_t scale = uint64_t(1) << dep.targetInfo;
+          if ((addr & 0xfffu) % scale != 0)
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Checks whether a non-DLS tree can use the secondary zero-GOT fallback:
+  //   - Root ADRP targets Page(target) in place (within signed 4 GiB range).
+  //   - Each GOT LDR becomes `add Rt, Rd_page, #:lo12:target`.
+  //   - Each dependent ADD/LDR/STR encodes its original `dep.addend` (delta 0).
+  bool canFoldSecondary(const DlsGroupTree &tree, uint64_t secAddr,
+                        uint64_t targetVA) const {
+    uint64_t adrpOff = tree.sec->relocs()[tree.rootRelocIdx].offset;
+    int64_t pageDiff =
+        static_cast<int64_t>(dlsGetAArch64Page(targetVA)) -
+        static_cast<int64_t>(dlsGetAArch64Page(secAddr + adrpOff));
+    if (!isInt<33>(pageDiff))
+      return false;
+    return canTreeUseDlsDelta(*this, tree, 0);
+  }
+
+  // A non-DLS group can drop its GOT entry if either direct ADRP folding or
+  // `adrp + add` address materialization is in range for the current layout.
+  bool canFoldNonDlsGroup(Ctx &ctx, const DlsGroupTree &tree, uint64_t secAddr,
+                          uint64_t targetVA) const override {
+    return canFoldPrimary(ctx, tree, secAddr, targetVA) ||
+           canFoldSecondary(tree, secAddr, targetVA);
+  }
+
+  // Patches GOT-backed trees (`UnrelaxedGot` with delta = 0, or `DlsAnchor`
+  // with `gotSym = anchor_k` and `delta = off(target) - off(anchor_k)`).
+  // The root ADRP was already relocated to `gotSym`'s GOT page during standard
+  // relocation processing; here we patch each GOT LDR's page offset and fold
+  // `delta` into every dependent ADD/LDR/STR.
+  void applyGotOrAnchorGroup(Ctx &ctx, const DlsGroupTree &tree,
+                             uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    uint64_t gotVA = tree.gotSym->getGotVA(ctx);
+    for (const DlsLoadNode &load : tree.loads) {
+      // Skip slots overwritten with a branch to a Cortex-A53 erratum 843419
+      // thunk; applyAArch64PatchDlsRelax patches the moved copy in .text.patch.
+      if (relocs[load.loadRelocIdx].type != R_AARCH64_JUMP26) {
+        uint64_t loadOff = relocs[load.loadRelocIdx].offset;
+        if ((gotVA & 7u) != 0)
+          Err(ctx) << tree.sec->getLocation(loadOff)
+                   << ": improperly aligned GOT entry for "
+                      "R_AARCH64_DLS_GOT_LO12";
+        writeAArch64Imm12(buf + loadOff, (gotVA & 0xfffu) >> 3);
+      }
+
+      for (const DlsDepUse &dep : load.deps) {
+        if (relocs[dep.relocIdx].type == R_AARCH64_JUMP26)
+          continue;
+        uint64_t depOff = relocs[dep.relocIdx].offset;
+        uint8_t *loc = buf + depOff;
+        int64_t finalOff = 0;
+        if (llvm::AddOverflow(dep.addend, tree.delta, finalOff)) {
+          Err(ctx) << tree.sec->getLocation(depOff) << ": relocation "
+                   << dep.type << " offset overflow";
+          continue;
+        }
+        if (dep.type == R_AARCH64_DLS_ADD12) {
+          if (finalOff < 0 || finalOff > 4095) {
+            Err(ctx) << tree.sec->getLocation(depOff)
+                     << ": relocation R_AARCH64_DLS_ADD12 out of range: "
+                     << finalOff;
+            continue;
+          }
+          // Fold a zero-offset 64-bit self-ADD (`add Xd, Xd, #0`, bits [31:22]
+          // = 1001000100 == 0x91000000 and Rd == Rn) to `nop` (0xd503201f).
+          // This eliminates the materialized ADD emitted for escaping pointers
+          // when the target lands at delta 0 (unrelaxed or anchor base).
+          uint32_t insn = read32le(loc);
+          if (ctx.arg.relax && ctx.arg.zDlsRelax && finalOff == 0 &&
+              (insn & 0xffc00000u) == 0x91000000u &&
+              (insn & 0x1fu) == ((insn >> 5) & 0x1fu)) {
+            write32le(loc, 0xd503201fu); // nop
+            continue;
+          }
+          writeAArch64Imm12(loc, finalOff);
+        } else {
+          uint64_t scale = uint64_t(1) << dep.targetInfo;
+          if (finalOff < 0 || (uint64_t(finalOff) % scale != 0) ||
+              (uint64_t(finalOff) >> dep.targetInfo) > 4095) {
+            Err(ctx) << tree.sec->getLocation(depOff)
+                     << ": relocation R_AARCH64_DLS_LDST12 offset " << finalOff
+                     << " is misaligned or out of range for access scale "
+                     << scale;
+            continue;
+          }
+          writeAArch64Imm12(loc, uint64_t(finalOff) >> dep.targetInfo);
+        }
+      }
+    }
+  }
+
+  // Rewrites a `NonDlsZeroGot` tree to direct PC-relative addressing without
+  // any GOT entry, preferring primary ADRP folding over secondary `adrp + add`.
+  void applyNonDlsZeroGotGroup(Ctx &ctx, const DlsGroupTree &tree,
+                               uint64_t secAddr, uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    uint64_t targetVA = tree.target->getVA(ctx, 0);
+    bool usePrimary = canFoldPrimary(ctx, tree, secAddr, targetVA);
+    if (!usePrimary && !canFoldSecondary(tree, secAddr, targetVA)) {
+      Err(ctx) << tree.sec->getLocation(relocs[tree.rootRelocIdx].offset)
+               << ": DLS non-DLS PC-relative relaxation out of range for '"
+               << tree.target << "'; link with -z nodls-relax";
+      return;
+    }
+    uint64_t pageOff = relocs[tree.rootRelocIdx].offset;
+    if (usePrimary) {
+      // Primary folding: eliminate the original ADRP (`nop`), rewrite each GOT
+      // LDR into `adrp Rt, Page(target + dep0.addend)`, and fold the 12-bit
+      // page offset of `target + dep.addend` directly into each dependent use.
+      write32le(buf + pageOff, 0xd503201fu); // nop
+      for (const DlsLoadNode &load : tree.loads) {
+        uint64_t loadOff = relocs[load.loadRelocIdx].offset;
+        uint64_t commonPage = dlsGetAArch64Page(targetVA + load.deps[0].addend);
+        int64_t pageDiff =
+            static_cast<int64_t>(commonPage) -
+            static_cast<int64_t>(dlsGetAArch64Page(secAddr + loadOff));
+        write32le(buf + loadOff, 0x90000000u | load.rPtr); // adrp Rt, ...
+        writeAArch64AdrpImm(buf + loadOff, uint64_t(pageDiff >> 12));
+
+        for (const DlsDepUse &dep : load.deps) {
+          uint64_t depOff = relocs[dep.relocIdx].offset;
+          uint8_t *loc = buf + depOff;
+          uint64_t lo12 = (targetVA + dep.addend) & 0xfffu;
+          if (dep.type == R_AARCH64_DLS_ADD12) {
+            // Fold zero-offset 64-bit self-ADD (when target + addend is page
+            // aligned) to `nop`.
+            uint32_t insn = read32le(loc);
+            if (lo12 == 0 && (insn & 0xffc00000u) == 0x91000000u &&
+                (insn & 0x1fu) == ((insn >> 5) & 0x1fu)) {
+              write32le(loc, 0xd503201fu); // nop
+              continue;
+            }
+            writeAArch64Imm12(loc, lo12);
+          } else {
+            writeAArch64Imm12(loc, lo12 >> dep.targetInfo);
+          }
+        }
+      }
+    } else {
+      // Secondary fallback: keep ADRP at `.dls_got_page` targeting Page(target)
+      // and rewrite each GOT LDR at `.dls_got_load` into 64-bit unshifted
+      // `add Rt_load, Rd_page, #:lo12:target` (0x91000000), leaving each
+      // dependent instruction with its original field offset (`dep.addend`).
+      int64_t pageDiff =
+          static_cast<int64_t>(dlsGetAArch64Page(targetVA)) -
+          static_cast<int64_t>(dlsGetAArch64Page(secAddr + pageOff));
+      write32le(buf + pageOff, 0x90000000u | tree.rootReg);
+      writeAArch64AdrpImm(buf + pageOff, uint64_t(pageDiff >> 12));
+
+      uint32_t lo12 = targetVA & 0xfffu;
+      for (const DlsLoadNode &load : tree.loads) {
+        // Skip instructions moved to `.text.patch` by erratum 843419 patching;
+        // applyAArch64PatchDlsRelax rewrites the relocated copy there.
+        if (relocs[load.loadRelocIdx].type != R_AARCH64_JUMP26) {
+          uint64_t loadOff = relocs[load.loadRelocIdx].offset;
+          write32le(buf + loadOff, 0x91000000u | load.rPtr |
+                                       (uint32_t(tree.rootReg) << 5) |
+                                       (lo12 << 10));
+        }
+        for (const DlsDepUse &dep : load.deps) {
+          if (relocs[dep.relocIdx].type == R_AARCH64_JUMP26)
+            continue;
+          uint64_t depOff = relocs[dep.relocIdx].offset;
+          uint8_t *loc = buf + depOff;
+          int64_t finalOff = dep.addend;
+          if (dep.type == R_AARCH64_DLS_ADD12) {
+            uint32_t insn = read32le(loc);
+            if (finalOff == 0 && (insn & 0xffc00000u) == 0x91000000u &&
+                (insn & 0x1fu) == ((insn >> 5) & 0x1fu)) {
+              write32le(loc, 0xd503201fu); // nop
+              continue;
+            }
+            writeAArch64Imm12(loc, finalOff);
+          } else {
+            writeAArch64Imm12(loc, uint64_t(finalOff) >> dep.targetInfo);
+          }
+        }
+      }
+    }
+  }
+};
+} // namespace
+
+// Applies DLS relaxations to instructions relocated into synthetic
+// `.text.patch` sections by `--fix-cortex-a53-843419`.
+//
+// When the erratum pass moves an instruction out of its input section, it
+// leaves an R_AARCH64_JUMP26 branch at the original offset (which
+// applyGotOrAnchorGroup / applyNonDlsZeroGotGroup skip) and copies the
+// instruction plus its DLS relocation into `.text.patch`. Each copied
+// relocation still references the local marker symbol in the original section,
+// letting us look up the owning DlsGroupTree and patch the moved instruction.
+static void applyAArch64PatchDlsRelax(Ctx &ctx, InputSection &sec,
+                                      uint8_t *buf) {
+  DlsRelaxState *state = ctx.dlsRelax;
+  if (!state || !isa<SyntheticSection>(sec) || sec.name != ".text.patch")
+    return;
+  for (const Relocation &rel : sec.relocs()) {
+    if (rel.type != R_AARCH64_DLS_GOT_LO12 &&
+        rel.type != R_AARCH64_DLS_LDST12 && rel.type != R_AARCH64_DLS_ADD12)
+      continue;
+    auto *marker = dyn_cast_or_null<Defined>(rel.sym);
+    if (!marker || !marker->section)
+      continue;
+    auto it = state->secTrees.find(marker->section);
+    if (it == state->secTrees.end())
+      continue;
+    uint8_t *loc = buf + rel.offset;
+    if (rel.type == R_AARCH64_DLS_GOT_LO12) {
+      // Match the moved GOT LDR back to its tree via the root ADRP offset.
+      // Primary non-DLS folding is disabled when erratum 843419 patching is
+      // active, so NonDlsZeroGot always uses secondary `add Rt, Xpage, #lo12`.
+      for (uint32_t treeIdx : it->second) {
+        const DlsGroupTree &tree = state->trees[treeIdx];
+        if (!tree.valid ||
+            tree.sec->relocs()[tree.rootRelocIdx].offset != marker->value)
+          continue;
+        if (tree.mode == DlsGroupMode::NonDlsZeroGot) {
+          uint32_t rPtr = read32le(loc) & 0x1fu;
+          uint32_t lo12 = tree.target->getVA(ctx, 0) & 0xfffu;
+          write32le(loc, 0x91000000u | rPtr | (uint32_t(tree.rootReg) << 5) |
+                             (lo12 << 10));
+        } else {
+          uint64_t gotVA = tree.gotSym->getGotVA(ctx);
+          if ((gotVA & 7u) != 0)
+            Err(ctx) << sec.getLocation(rel.offset)
+                     << ": improperly aligned GOT entry for "
+                        "R_AARCH64_DLS_GOT_LO12";
+          writeAArch64Imm12(loc, (gotVA & 0xfffu) >> 3);
+        }
+        break;
+      }
+      continue;
+    }
+    // Dependent R_AARCH64_DLS_ADD12 / R_AARCH64_DLS_LDST12: locate the parent
+    // load node by its `.dls_got_load*` offset, apply `tree.delta` for GOT or
+    // anchor modes (or raw `rel.addend` for secondary NonDlsZeroGot), and
+    // encode the final imm12.
+    for (uint32_t treeIdx : it->second) {
+      const DlsGroupTree &tree = state->trees[treeIdx];
+      if (!tree.valid)
+        continue;
+      bool found = false;
+      for (const DlsLoadNode &load : tree.loads) {
+        if (load.labelOff != marker->value)
+          continue;
+        found = true;
+        int64_t finalOff = rel.addend;
+        if (tree.mode != DlsGroupMode::NonDlsZeroGot &&
+            llvm::AddOverflow(rel.addend, tree.delta, finalOff)) {
+          Err(ctx) << sec.getLocation(rel.offset) << ": relocation " << rel.type
+                   << " offset overflow";
+          break;
+        }
+        if (rel.type == R_AARCH64_DLS_ADD12) {
+          if (finalOff < 0 || finalOff > 4095) {
+            Err(ctx) << sec.getLocation(rel.offset)
+                     << ": relocation R_AARCH64_DLS_ADD12 out of range: "
+                     << finalOff;
+            break;
+          }
+          writeAArch64Imm12(loc, finalOff);
+        } else {
+          uint8_t scaleShift = 0;
+          if (!decodeAArch64LdstScaleShift(ctx, sec, rel.offset, read32le(loc),
+                                           scaleShift))
+            break;
+          uint64_t scale = uint64_t(1) << scaleShift;
+          if (finalOff < 0 || (uint64_t(finalOff) % scale != 0) ||
+              (uint64_t(finalOff) >> scaleShift) > 4095) {
+            Err(ctx) << sec.getLocation(rel.offset)
+                     << ": relocation R_AARCH64_DLS_LDST12 offset " << finalOff
+                     << " is misaligned or out of range for access scale "
+                     << scale;
+            break;
+          }
+          writeAArch64Imm12(loc, uint64_t(finalOff) >> scaleShift);
+        }
+        break;
+      }
+      if (found)
+        break;
+    }
+  }
+}
+
+const DlsRelaxHooks *AArch64::getDlsRelaxHooks() const {
+  static const AArch64DlsRelaxHooks hooks;
+  return &hooks;
 }
 
 static std::optional<uint64_t> getControlTransferAddend(InputSection &is,

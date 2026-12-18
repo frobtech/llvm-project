@@ -483,6 +483,18 @@ static bool hasSecRelSymbolRef(const MCExpr *Expr) {
   return false;
 }
 
+// Returns true if Expr contains a @DLS (X86::S_DLS) symbol reference, either
+// directly or nested inside a binary expression (e.g., .Lload0+off@DLS).
+static bool hasDlsSymbolRef(const MCExpr *Expr) {
+  if (!Expr)
+    return false;
+  if (const auto *Ref = dyn_cast<MCSymbolRefExpr>(Expr))
+    return Ref->getSpecifier() == X86::S_DLS;
+  if (const auto *Bin = dyn_cast<MCBinaryExpr>(Expr))
+    return hasDlsSymbolRef(Bin->getLHS()) || hasDlsSymbolRef(Bin->getRHS());
+  return false;
+}
+
 static bool isPCRel32Branch(const MCInst &MI, const MCInstrInfo &MCII) {
   unsigned Opcode = MI.getOpcode();
   const MCInstrDesc &Desc = MCII.get(Opcode);
@@ -809,9 +821,24 @@ void X86MCCodeEmitter::emitMemModRMByte(
     // Displacement may be 0 for [EBP], [R13], [R21], [R29] case if {disp32}
     // pseudo prefix prevented using disp8 above.
     emitByte(modRMByte(2, RegOpcodeField, BaseRegNo), CB);
+    // Symbolic @DLS displacements bypass the no-disp and disp8 fast paths above
+    // and therefore always reach this mod=2 disp32 encoding. Emit
+    // reloc_dls_disp32 only for valid 64-bit unsegmented GR64-based operands
+    // without a 32-bit address-size override.
+    bool IsValidDlsMem = STI.hasFeature(X86::Is64Bit) &&
+                         !(MI.getFlags() & X86::IP_HAS_AD_SIZE) &&
+                         !X86_MC::needsAddressSizeOverride(
+                             MI, STI, static_cast<int>(Op), TSFlags) &&
+                         Ctx.getRegisterInfo()
+                             ->getRegClass(X86::GR64RegClassID)
+                             .contains(BaseReg) &&
+                         !MI.getOperand(Op + X86::AddrSegmentReg).getReg() &&
+                         Disp.isExpr() && hasDlsSymbolRef(Disp.getExpr());
     unsigned Opcode = MI.getOpcode();
-    unsigned FixupKind = Opcode == X86::MOV32rm ? X86::reloc_signed_4byte_relax
-                                                : X86::reloc_signed_4byte;
+    unsigned FixupKind = IsValidDlsMem ? X86::reloc_dls_disp32
+                         : Opcode == X86::MOV32rm
+                             ? X86::reloc_signed_4byte_relax
+                             : X86::reloc_signed_4byte;
     emitImmediate(Disp, MI.getLoc(), MCFixupKind(FixupKind), false, StartByte,
                   CB, Fixups);
     return;
@@ -863,9 +890,25 @@ void X86MCCodeEmitter::emitMemModRMByte(
   if (ForceDisp8)
     emitImmediate(Disp, MI.getLoc(), FK_Data_1, false, StartByte, CB, Fixups,
                   ImmOffset);
-  else if (ForceDisp32)
-    emitImmediate(Disp, MI.getLoc(), X86::reloc_signed_4byte, false, StartByte,
-                  CB, Fixups);
+  else if (ForceDisp32) {
+    // Same as the non-SIB disp32 path above, for SIB-encoded operands (such as
+    // R12/RSP bases or base+index forms): require 64-bit mode, no 32-bit
+    // address-size override, a GR64 base, no segment override, and an @DLS
+    // displacement to emit reloc_dls_disp32.
+    bool IsValidDlsMem = STI.hasFeature(X86::Is64Bit) && BaseReg &&
+                         !(MI.getFlags() & X86::IP_HAS_AD_SIZE) &&
+                         !X86_MC::needsAddressSizeOverride(
+                             MI, STI, static_cast<int>(Op), TSFlags) &&
+                         Ctx.getRegisterInfo()
+                             ->getRegClass(X86::GR64RegClassID)
+                             .contains(BaseReg) &&
+                         !MI.getOperand(Op + X86::AddrSegmentReg).getReg() &&
+                         Disp.isExpr() && hasDlsSymbolRef(Disp.getExpr());
+    emitImmediate(Disp, MI.getLoc(),
+                  IsValidDlsMem ? X86::reloc_dls_disp32
+                                : X86::reloc_signed_4byte,
+                  false, StartByte, CB, Fixups);
+  }
 }
 
 /// Emit all instruction prefixes.

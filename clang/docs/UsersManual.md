@@ -4283,15 +4283,19 @@ that it keeps the `SHF_DLS` sections.
 Otherwise the linker turns them back into ordinary writable data, which is
 always valid, so objects and static libraries compiled with `-fdls` can be used
 in any link.
-The driver does this for targets that use the GNU-style linker invocation, such
-as Linux and Android.
+The driver does this for Fuchsia and for targets that use the GNU-style linker
+invocation, such as Linux and Android.
 For other ELF targets `-fdls` affects compilation only, and `-z dls` must be
 passed to the linker explicitly (`-Wl,-z,dls`).
 
-`-fdls` applies to `-fPIC` code and to shared library links only.
-It has no effect when compiling non-PIC code or `-fPIE` code, and is not passed
-to `-static`, `-static-pie`, or `-r` links (which always preserve `SHF_DLS`
-sections).
+On Fuchsia, DLS is enabled by default for `-fPIC` code and shared library
+links, and can be enabled explicitly with `-fdls` for `-fPIE` code and
+dynamically linked executables.
+On other supported ELF targets, `-fdls` applies to `-fPIC` code and to shared
+library links only; it has no effect when compiling non-PIC code or `-fPIE`
+code.
+`-z dls` is not passed to `-static`, `-static-pie`, or `-r` links (which always
+preserve `SHF_DLS` sections).
 
 The macro `__DLS__` is predefined when DLS is in effect for a compilation, so
 that hand-written assembly can use GOT-indirect access to global variables.
@@ -4303,7 +4307,8 @@ debugger needs DLS support to find such variables.
 
 :::{option} -fno-dls
 
-Do not use ELF Dynamically Linked Storage (default).
+Do not use ELF Dynamically Linked Storage (default except on Fuchsia `-fPIC`
+and shared library links).
 :::
 
 ### Comment Parsing Options

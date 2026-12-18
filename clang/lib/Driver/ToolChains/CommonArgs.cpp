@@ -1025,8 +1025,9 @@ bool tools::isDlsEnabled(const llvm::Triple &Triple, const ArgList &Args,
   if (!isDlsSupported(Triple))
     return false;
   if (const Arg *A = Args.getLastArg(options::OPT_fdls, options::OPT_fno_dls))
-    return A->getOption().matches(options::OPT_fdls) && !IsPIE;
-  return false;
+    return A->getOption().matches(options::OPT_fdls) &&
+           (!IsPIE || Triple.isOSFuchsia());
+  return Triple.isOSFuchsia() && !IsPIE;
 }
 
 bool tools::isTLSDESCEnabled(const ToolChain &TC,

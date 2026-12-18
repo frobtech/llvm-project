@@ -507,6 +507,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   can relocate each module's writable data arena independently of its static
   image load bias.
   The macro `__DLS__` is predefined when it is in effect.
+  On Fuchsia, DLS is enabled by default for `-fPIC` code and shared library
+  links, and can be opted into for `-fPIE` code and dynamically linked
+  executables with `-fdls`.
 
 - New option `-fmodules-validate-directory-dependencies` makes an implicitly
   built module out of date when a header is added to a directory it enumerated,

@@ -104,6 +104,16 @@ void fuchsia::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   else if (Args.hasArg(options::OPT_shared))
     CmdArgs.push_back("-shared");
 
+  // The linker reduces Dynamically Linked Storage to ordinary data unless it
+  // is told to keep it. Keep it in a shared library unless -fno-dls is given,
+  // and in a dynamically linked executable only when -fdls is given.
+  if (!Args.hasArg(options::OPT_r, options::OPT_static,
+                   options::OPT_static_pie) &&
+      isDlsEnabled(Triple, Args, /*IsPIE=*/!Args.hasArg(options::OPT_shared))) {
+    CmdArgs.push_back("-z");
+    CmdArgs.push_back("dls");
+  }
+
   const SanitizerArgs &SanArgs = ToolChain.getSanitizerArgs(Args);
 
   if (!Args.hasArg(options::OPT_shared) && !Args.hasArg(options::OPT_r)) {

@@ -3175,9 +3175,9 @@ are grouped into a single {ref}`attribute group <attrgrp>`.
 :   This attribute opts a global variable out of ELF Dynamically Linked Storage
     (`SHF_DLS`) when the `dls` module flag is enabled.
     A definition carrying this attribute remains in standard `.data` or `.bss`
-    sections, and `dso_local` definitions or declarations carrying this
-    attribute may use direct PC-relative addressing rather than GOT-indirect
-    relocations.
+    sections (or keeps its custom section's ordinary flags), and `dso_local`
+    definitions or declarations carrying this attribute may use direct
+    PC-relative addressing rather than GOT-indirect relocations.
 
 `no_sanitize_address`
 :   This attribute indicates that the global variable should not have
@@ -10053,14 +10053,33 @@ disabled) enables the generic ELF Dynamically Linked Storage (`DLS`) ABI when
 compiling position-independent code (the PIC relocation model, for a shared
 object or a position-independent executable) on ELF targets.
 
-When enabled, eligible defined writable non-TLS global variables without an
-explicit section or the `no-dls` attribute are emitted into `.dlsdata` /
-`.dlsdata.<sym>` (`SHT_PROGBITS`) or `.dlsbss` / `.dlsbss.<sym>` (`SHT_NOBITS`)
-with `SHF_DLS`.
+When enabled, eligible defined writable non-TLS global variables without the
+`no-dls` attribute are emitted into `.dlsdata` / `.dlsdata.<sym>`
+(`SHT_PROGBITS`) or `.dlsbss` / `.dlsbss.<sym>` (`SHT_NOBITS`) with `SHF_DLS`.
+
+A non-constant global variable in a custom section (an explicit `section`, or a
+`data-section` or `bss-section` attribute that applies to its kind) is eligible
+if the section's name allows DLS, and the section then gets `SHF_DLS`.
+A constant is never DLS, whether or not it needs relocations, so constants in a
+custom section keep that section's ordinary flags.
+Under `-z dls`, combining `SHF_DLS` and non-`SHF_DLS` input sections into the
+same custom output section (for example, placing both a writable global and a
+constant or `"no-dls"` global in the same custom section) is a link error; mark
+writable globals `"no-dls"` when they share a non-DLS custom section.
+Names that start with `.` (such as `.data`, `.bss`, `.data.rel.ro`,
+`.init_array`, or `.note.*`) are reserved and never get `SHF_DLS`, except
+`.dlsdata`, `.dlsbss`, and names with those prefixes followed by `.`.
+Names that start with `__llvm`, `llvm_`, `llvm.`, `__sancov`, `__asan`,
+`asan_globals`, `__hwasan`, `hwasan_globals`, `__msan`, or `__memprof` are used
+by instrumentation and metadata and never get `SHF_DLS`.
+A `__start_<name>` or `__stop_<name>` symbol that bounds an `SHF_DLS` section
+is itself a DLS symbol.
+
 Because the runtime arena for `PT_DLS` is allocated at a dynamic bias
 independent of the module's load bias, all accesses to eligible definitions and
-non-opted-out declarations (including `hidden`, `dso_local`, `common`, and
-`available_externally` globals) use GOT-indirect relocations rather than direct
+to declarations that might be DLS (including `hidden`, `dso_local`, `common`,
+and `available_externally` globals, and declarations with an explicit section
+whose name allows DLS) use GOT-indirect relocations rather than direct
 PC-relative relocations.
 
 ```llvm

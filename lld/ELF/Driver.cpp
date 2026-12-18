@@ -1703,6 +1703,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   // to with -z dls. A relocatable link always preserves it, whichever option
   // it is given.
   ctx.arg.zDls = getZFlag(args, "dls", "nodls", false);
+  ctx.arg.zDlsNoSentinel = hasZOption(args, "dls-no-sentinel");
   ctx.arg.zRelro = getZFlag(args, "relro", "norelro", true);
   ctx.arg.zRetpolineplt = hasZOption(args, "retpolineplt");
   ctx.arg.zRodynamic = hasZOption(args, "rodynamic");

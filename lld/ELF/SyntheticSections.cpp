@@ -550,6 +550,10 @@ bool GotSection::addTlsIndex() {
   return true;
 }
 
+uint64_t GotSection::addDlsSentinelEntry() {
+  return numEntries++ * ctx.target->gotEntrySize;
+}
+
 uint32_t GotSection::getTlsDescOffset(const Symbol &sym) const {
   return sym.getTlsDescIdx(ctx) * ctx.target->gotEntrySize;
 }
@@ -1292,6 +1296,11 @@ std::vector<std::pair<int32_t, uint64_t>> DynamicSection::computeContents() {
     addInt(DT_AARCH64_AUTH_RELRSZ, ctx.in.relrAuthDyn->getParent()->size);
     addInt(DT_AARCH64_AUTH_RELRENT, ctx.arg.wordsize);
   }
+  if (ctx.in.dlsRelrDyn && ctx.in.dlsRelrDyn->getParent() &&
+      !ctx.in.dlsRelrDyn->relocs.empty()) {
+    addInSec(DT_DLS_RELR, *ctx.in.dlsRelrDyn);
+    addInt(DT_DLS_RELRSZ, ctx.in.dlsRelrDyn->getParent()->size);
+  }
   if (ctx.in.relaPlt->isNeeded()) {
     addInSec(DT_JMPREL, *ctx.in.relaPlt);
     entries.emplace_back(DT_PLTRELSZ, addPltRelSz(ctx));
@@ -1628,14 +1637,34 @@ template <class ELFT> void RelocationSection::writeToImpl(uint8_t *buf) {
   }
 }
 
-RelrBaseSection::RelrBaseSection(Ctx &ctx, unsigned concurrency,
-                                 bool isAArch64Auth)
-    : SyntheticSection(
-          ctx, isAArch64Auth ? ".relr.auth.dyn" : ".relr.dyn",
-          isAArch64Auth
-              ? SHT_AARCH64_AUTH_RELR
-              : (ctx.arg.useAndroidRelrTags ? SHT_ANDROID_RELR : SHT_RELR),
-          SHF_ALLOC, ctx.arg.wordsize),
+static StringRef getRelrSectionName(RelrKind kind) {
+  switch (kind) {
+  case RelrKind::Standard:
+    return ".relr.dyn";
+  case RelrKind::AArch64Auth:
+    return ".relr.auth.dyn";
+  case RelrKind::Dls:
+    return ".relr.dls.dyn";
+  }
+  llvm_unreachable("invalid RelrKind");
+}
+
+static uint32_t getRelrSectionType(Ctx &ctx, RelrKind kind) {
+  switch (kind) {
+  case RelrKind::Standard:
+    return ctx.arg.useAndroidRelrTags ? SHT_ANDROID_RELR : SHT_RELR;
+  case RelrKind::AArch64Auth:
+    return SHT_AARCH64_AUTH_RELR;
+  case RelrKind::Dls:
+    return SHT_RELR;
+  }
+  llvm_unreachable("invalid RelrKind");
+}
+
+RelrBaseSection::RelrBaseSection(Ctx &ctx, unsigned concurrency, RelrKind kind)
+    : SyntheticSection(ctx, getRelrSectionName(kind),
+                       getRelrSectionType(ctx, kind), SHF_ALLOC,
+                       ctx.arg.wordsize),
       relocsVec(concurrency) {}
 
 void RelrBaseSection::mergeRels() {
@@ -1924,8 +1953,8 @@ bool AndroidPackedRelocationSection::updateAllocSize(Ctx &ctx) {
   return relocData.size() != oldSize;
 }
 
-RelrSection::RelrSection(Ctx &ctx, unsigned concurrency, bool isAArch64Auth)
-    : RelrBaseSection(ctx, concurrency, isAArch64Auth) {
+RelrSection::RelrSection(Ctx &ctx, unsigned concurrency, RelrKind kind)
+    : RelrBaseSection(ctx, concurrency, kind) {
   this->entsize = ctx.arg.wordsize;
 }
 
@@ -1980,24 +2009,38 @@ bool RelrSection::updateAllocSize(Ctx &ctx) {
   const size_t nBits = wordsize * 8 - 1;
 
   // Get offsets for all relative relocations and sort them.
-  std::unique_ptr<uint64_t[]> offsets(new uint64_t[relocs.size()]);
-  parallelFor(0, relocs.size(),
-              [&](size_t i) { offsets[i] = relocs[i].getOffset(); });
-  parallelSort(offsets.get(), offsets.get() + relocs.size());
+  struct Entry {
+    uint64_t offset;
+    bool isDls;
+  };
+  std::unique_ptr<Entry[]> entries(new Entry[relocs.size()]);
+  parallelFor(0, relocs.size(), [&](size_t i) {
+    entries[i] = {relocs[i].getOffset(),
+                  (relocs[i].inputSec->flags & SHF_DLS) != 0};
+  });
+  parallelSort(entries.get(), entries.get() + relocs.size(),
+               [](const Entry &a, const Entry &b) {
+                 if (a.offset != b.offset)
+                   return a.offset < b.offset;
+                 return a.isDls < b.isDls;
+               });
 
   // For each leading relocation, find following ones that can be folded
   // as a bitmap and fold them.
   for (size_t i = 0, e = relocs.size(); i != e;) {
     // Add a leading relocation.
-    relrRelocs.push_back(offsets[i]);
-    uint64_t base = offsets[i] + wordsize;
+    relrRelocs.push_back(entries[i].offset);
+    uint64_t base = entries[i].offset + wordsize;
+    const bool leadIsDls = entries[i].isDls;
     ++i;
 
     // Find foldable relocations to construct bitmaps.
     for (;;) {
       uint64_t bitmap = 0;
       for (; i != e; ++i) {
-        uint64_t d = offsets[i] - base;
+        if (entries[i].isDls != leadIsDls)
+          break;
+        uint64_t d = entries[i].offset - base;
         if (d >= nBits * wordsize || d % wordsize)
           break;
         bitmap |= uint64_t(1) << (d / wordsize);
@@ -2012,7 +2055,7 @@ bool RelrSection::updateAllocSize(Ctx &ctx) {
   // Don't allow the section to shrink; otherwise the size of the section can
   // oscillate infinitely. Trailing 1s do not decode to more relocations.
   if (relrRelocs.size() < oldSize) {
-    Log(ctx) << ".relr.dyn needs " << (oldSize - relrRelocs.size())
+    Log(ctx) << name << " needs " << (oldSize - relrRelocs.size())
              << " padding word(s)";
     relrRelocs.resize(oldSize, 1);
   }
@@ -4723,9 +4766,17 @@ void elf::createSyntheticSections(Ctx &ctx) {
     if (ctx.arg.relrPackDynRelocs) {
       ctx.in.relrDyn = std::make_unique<RelrSection>(ctx, threadCount);
       add(*ctx.in.relrDyn);
-      ctx.in.relrAuthDyn = std::make_unique<RelrSection>(
-          ctx, threadCount, /*isAArch64Auth=*/true);
+      ctx.in.relrAuthDyn = std::make_unique<RelrSection>(ctx, threadCount,
+                                                         RelrKind::AArch64Auth);
       add(*ctx.in.relrAuthDyn);
+    }
+    if (ctx.arg.zDls && !ctx.arg.relocatable &&
+        llvm::any_of(ctx.inputSections, [](InputSection *s) {
+          return s->isLive() && (s->flags & SHF_ALLOC) && (s->flags & SHF_DLS);
+        })) {
+      ctx.in.dlsRelrDyn =
+          std::make_unique<RelrSection>(ctx, threadCount, RelrKind::Dls);
+      add(*ctx.in.dlsRelrDyn);
     }
 
     if (ctx.arg.ehFrameHdr) {

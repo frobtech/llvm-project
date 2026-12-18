@@ -325,6 +325,8 @@ public:
 
   bool isPositionIndependent() const;
 
+  bool shouldUseDls(const GlobalValue *GV) const;
+
   bool shouldAssumeDSOLocal(const GlobalValue *GV) const;
 
   /// Returns true if this target uses emulated TLS.

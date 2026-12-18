@@ -641,19 +641,26 @@ static unsigned getEntrySizeForKind(SectionKind Kind) {
 
 /// Return the section prefix name used by options FunctionsSections and
 /// DataSections.
-static StringRef getSectionPrefixForGlobal(SectionKind Kind, bool IsLarge) {
+static StringRef getSectionPrefixForGlobal(SectionKind Kind, bool IsLarge,
+                                           bool IsDls = false) {
   if (Kind.isText())
     return IsLarge ? ".ltext" : ".text";
   if (Kind.isReadOnly())
     return IsLarge ? ".lrodata" : ".rodata";
-  if (Kind.isBSS())
+  if (Kind.isBSS()) {
+    if (IsDls)
+      return ".dlsbss";
     return IsLarge ? ".lbss" : ".bss";
+  }
   if (Kind.isThreadData())
     return ".tdata";
   if (Kind.isThreadBSS())
     return ".tbss";
-  if (Kind.isData())
+  if (Kind.isData()) {
+    if (IsDls)
+      return ".dlsdata";
     return IsLarge ? ".ldata" : ".data";
+  }
   if (Kind.isReadOnlyWithRel())
     return IsLarge ? ".ldata.rel.ro" : ".data.rel.ro";
   llvm_unreachable("Unknown section kind");
@@ -664,8 +671,9 @@ getELFSectionNameForGlobal(const GlobalObject *GO, SectionKind Kind,
                            Mangler &Mang, const TargetMachine &TM,
                            bool UniqueSectionName,
                            const MachineJumpTableEntry *JTE) {
+  bool IsDls = (Kind.isData() || Kind.isBSS()) && TM.shouldUseDls(GO);
   SmallString<128> Name =
-      getSectionPrefixForGlobal(Kind, TM.isLargeGlobalValue(GO));
+      getSectionPrefixForGlobal(Kind, TM.isLargeGlobalValue(GO), IsDls);
   unsigned EntrySize = getEntrySizeForKind(Kind);
   if (Kind.isMergeableCString()) {
     // We also need alignment here.
@@ -983,6 +991,8 @@ static MCSection *selectELFSectionForGlobal(
 MCSection *TargetLoweringObjectFileELF::SelectSectionForGlobal(
     const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
   unsigned Flags = getELFSectionFlags(Kind, GO->getParent()->getTargetTriple());
+  if ((Kind.isData() || Kind.isBSS()) && TM.shouldUseDls(GO))
+    Flags |= ELF::SHF_DLS;
 
   // If we have -ffunction-section or -fdata-section then we should emit the
   // global value to a uniqued section specifically for it.

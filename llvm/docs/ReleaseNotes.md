@@ -59,6 +59,8 @@ Makes programs 10x faster by doing Special New Thing.
   `CallBase::isNoInline()` to query whether a function or call should not be
   inlined.
 
+* Added the `!"dls"` module flag and `"no-dls"` global variable attribute to control ELF Dynamically Linked Storage (`SHF_DLS`) section placement and GOT-indirect addressing in position-independent code on ELF targets.
+
 * LLVM now assigns persistent print IDs to metadata nodes. Reusing these IDs
   avoids repeated module-wide scans to rebuild metadata numbering, which can
   significantly speed up debug and pass printing on large modules. Keeping

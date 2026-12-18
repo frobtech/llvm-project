@@ -326,6 +326,9 @@ template <class ELFT> void ELFDumper<ELFT>::printProgramHeaders() {
     case ELF::PT_TLS:
       outs() << "    TLS ";
       break;
+    case ELF::PT_DLS:
+      outs() << "    DLS ";
+      break;
     default:
       outs() << " UNKNOWN ";
     }

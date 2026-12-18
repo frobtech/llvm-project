@@ -1,0 +1,62 @@
+## The value of an SHN_DLS symbol is an offset in the PT_DLS segment, not an
+## address in the image. When the disassembler looks for a symbol to name a
+## branch target, it considers SHN_ABS symbols but must not consider SHN_DLS
+## symbols. Also check PT_DLS and *DLS* output in -p and -t.
+
+# RUN: yaml2obj %s -o %t
+# RUN: llvm-objdump -d %t | FileCheck %s --check-prefix=DIS
+# RUN: llvm-objdump -p -t %t | FileCheck %s --check-prefix=SYM
+
+# DIS:      <.text>:
+# DIS-NEXT:   callq 0x10{{$}}
+# DIS-NEXT:   callq 0x20 <abs_sym>
+
+# SYM:     DLS off    0x{{[0-9a-f]+}} vaddr 0x0000000000001010 paddr 0x0000000000001010 align 2**4
+# SYM: 0000000000000000 l     O *DLS*	0000000000000004 l_dls
+# SYM: 0000000000000010 g     O *DLS*	0000000000000008 dls_sym
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .text
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_ALLOC, SHF_EXECINSTR ]
+    Address:      0x1000
+    ## callq 0x10; callq 0x20
+    Content:      "E80BF0FFFFE816F0FFFF"
+  - Name:         .dlsdata
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1010
+    Size:         16
+    AddressAlign: 16
+Symbols:
+  - Name:    l_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x0
+    Size:    4
+    Binding: STB_LOCAL
+  - Name:    dls_sym
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x10
+    Size:    8
+    Binding: STB_GLOBAL
+  - Name:    abs_sym
+    Index:   SHN_ABS
+    Value:   0x20
+    Binding: STB_GLOBAL
+ProgramHeaders:
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    VAddr:    0x1010
+    FileSize: 16
+    MemSize:  16
+    Align:    16
+    FirstSec: .dlsdata
+    LastSec:  .dlsdata

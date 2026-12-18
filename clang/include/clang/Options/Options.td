@@ -5229,6 +5229,11 @@ defm separate_named_sections : BoolFOption<"separate-named-sections",
   PosFlag<SetTrue, [], [ClangOption, CC1Option],
           "Use separate unique sections for named sections (ELF Only)">,
   NegFlag<SetFalse>>;
+defm dls : BoolFOption<"dls",
+  CodeGenOpts<"Dls">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Place mutable globals in ELF SHF_DLS sections in PIC or PIE code">,
+  NegFlag<SetFalse>>;
 
 defm split_machine_functions: BoolFOption<"split-machine-functions",
   CodeGenOpts<"SplitMachineFunctions">, DefaultFalse,

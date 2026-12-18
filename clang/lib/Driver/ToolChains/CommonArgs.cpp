@@ -1015,6 +1015,17 @@ void tools::addSeparateSectionFlags(const llvm::Triple &Triple,
     CmdArgs.push_back("-fdata-sections");
 }
 
+bool tools::isDlsSupported(const llvm::Triple &Triple) { return false; }
+
+bool tools::isDlsEnabled(const llvm::Triple &Triple, const ArgList &Args,
+                         bool IsPIE) {
+  if (!isDlsSupported(Triple))
+    return false;
+  if (const Arg *A = Args.getLastArg(options::OPT_fdls, options::OPT_fno_dls))
+    return A->getOption().matches(options::OPT_fdls) && !IsPIE;
+  return false;
+}
+
 bool tools::isTLSDESCEnabled(const ToolChain &TC,
                              const llvm::opt::ArgList &Args) {
   const llvm::Triple &Triple = TC.getEffectiveTriple();

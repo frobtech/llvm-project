@@ -6795,6 +6795,16 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                      options::OPT_fno_unique_section_names);
   Args.addOptInFlag(CmdArgs, options::OPT_fseparate_named_sections,
                     options::OPT_fno_separate_named_sections);
+  if (JA.isDeviceOffloading(Action::OFK_None)) {
+    const Arg *A = Args.getLastArg(options::OPT_fdls, options::OPT_fno_dls);
+    if (A && A->getOption().matches(options::OPT_fdls) &&
+        !isDlsSupported(Triple))
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << A->getAsString(Args) << TripleStr;
+    else if (RelocationModel == llvm::Reloc::PIC_ &&
+             isDlsEnabled(Triple, Args, IsPIE))
+      CmdArgs.push_back("-fdls");
+  }
   Args.addOptInFlag(CmdArgs, options::OPT_funique_internal_linkage_names,
                     options::OPT_fno_unique_internal_linkage_names);
   Args.addOptInFlag(CmdArgs, options::OPT_funique_basic_block_section_names,

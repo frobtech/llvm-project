@@ -1408,6 +1408,10 @@ static void InitializePredefinedMacros(const TargetInfo &TI,
       Builder.defineMacro("__PIE__", Twine(PICLevel));
       Builder.defineMacro("__pie__", Twine(PICLevel));
     }
+    // Writable globals may be in ELF Dynamically Linked Storage, so that
+    // hand-written assembly must reach them through the GOT.
+    if (CGOpts.Dls && TI.getTriple().isOSBinFormatELF())
+      Builder.defineMacro("__DLS__");
   }
 
   // Macros to control C99 numerics and <float.h>

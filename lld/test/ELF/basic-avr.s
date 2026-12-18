@@ -53,7 +53,7 @@ foo:
 # ELF-NEXT:   W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
 # ELF-NEXT:   L (link order), O (extra OS processing required), G (group), T (TLS),
 # ELF-NEXT:   C (compressed), x (unknown), o (OS specific), E (exclude),
-# ELF-NEXT:   R (retain), p (processor specific)
+# ELF-NEXT:   R (retain), P (DLS), p (processor specific)
 
 # ELF:      Elf file type is EXEC (Executable file)
 # ELF-NEXT: Entry point 0x0

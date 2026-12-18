@@ -627,7 +627,7 @@ Makes programs 10x faster by doing Special New Thing.
 
 ### Changes to the LLVM tools
 
-* Added generic ELF Dynamically Linked Storage (`DLS`) support (`SHF_DLS` / `'D'` in MC and `'P'` in `llvm-readelf`, `PT_DLS`, `SHN_DLS`, `DT_DLS_RELR` / `DT_DLS_RELRSZ`) across `llvm-mc`, `llvm-readobj`, `llvm-readelf`, `yaml2obj`, and `obj2yaml`.
+* Added generic ELF Dynamically Linked Storage (`DLS`) support (`SHF_DLS` / `'D'` in MC and `'P'` in `llvm-readelf`, `PT_DLS`, `SHN_DLS`, `DT_DLS_RELR` / `DT_DLS_RELRSZ`) across `llvm-mc`, `llvm-readobj`, `llvm-readelf`, `llvm-nm`, `llvm-objdump`, `llvm-objcopy`, `yaml2obj`, and `obj2yaml`.
 
 * `llvm-mc` now supports `--verify[=<prefixes>]` to check diagnostics against `<prefix>-<kind> {{...}}` comments in the input instead of printing them.
 

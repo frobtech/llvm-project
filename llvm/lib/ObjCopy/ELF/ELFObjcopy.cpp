@@ -78,6 +78,8 @@ static Expected<uint64_t> getNewShfFlags(SectionFlag AllFlags,
     NewFlags |= ELF::SHF_STRINGS;
   if (AllFlags & SectionFlag::SecExclude)
     NewFlags |= ELF::SHF_EXCLUDE;
+  if (AllFlags & SectionFlag::SecDls)
+    NewFlags |= ELF::SHF_DLS;
   if (AllFlags & SectionFlag::SecLarge) {
     if (EMachine != EM_X86_64)
       return createStringError(errc::invalid_argument,

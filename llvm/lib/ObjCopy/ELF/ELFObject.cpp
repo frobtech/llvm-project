@@ -650,6 +650,7 @@ static bool isValidReservedSectionIndex(uint16_t Index, uint16_t Machine) {
   switch (Index) {
   case SHN_ABS:
   case SHN_COMMON:
+  case SHN_DLS:
     return true;
   }
 
@@ -696,6 +697,7 @@ uint16_t Symbol::getShndx() const {
   }
 
   assert(ShndxType == SYMBOL_ABS || ShndxType == SYMBOL_COMMON ||
+         ShndxType == SYMBOL_DLS ||
          (ShndxType >= SYMBOL_LOPROC && ShndxType <= SYMBOL_HIPROC) ||
          (ShndxType >= SYMBOL_LOOS && ShndxType <= SYMBOL_HIOS));
   return static_cast<uint16_t>(ShndxType);
@@ -1225,6 +1227,14 @@ static bool sectionWithinSegment(const SectionBase &Sec, const Segment &Seg) {
   if (Sec.OriginalOffset == std::numeric_limits<uint64_t>::max())
     return false;
 
+  bool SectionIsDls = Sec.Flags & SHF_DLS;
+  bool SegmentIsDls = Seg.Type == PT_DLS;
+  if (SegmentIsDls && !SectionIsDls)
+    return false;
+  if (SegmentIsDls && Seg.FileSize == 0 &&
+      (Sec.Type == SHT_NOBITS || Sec.Size == 0))
+    return Sec.Size <= Seg.MemSize;
+
   if (Sec.Type == SHT_NOBITS) {
     if (!(Sec.Flags & SHF_ALLOC))
       return false;
@@ -1232,6 +1242,9 @@ static bool sectionWithinSegment(const SectionBase &Sec, const Segment &Seg) {
     bool SectionIsTLS = Sec.Flags & SHF_TLS;
     bool SegmentIsTLS = Seg.Type == PT_TLS;
     if (SectionIsTLS != SegmentIsTLS)
+      return false;
+
+    if (SectionIsDls != SegmentIsDls)
       return false;
 
     return Seg.VAddr <= Sec.Addr &&

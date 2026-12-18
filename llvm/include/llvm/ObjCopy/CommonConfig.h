@@ -64,7 +64,8 @@ enum SectionFlag {
   SecShare = 1 << 11,
   SecExclude = 1 << 12,
   SecLarge = 1 << 13,
-  LLVM_MARK_AS_BITMASK_ENUM(/*LargestValue=*/SecLarge)
+  SecDls = 1 << 14,
+  LLVM_MARK_AS_BITMASK_ENUM(/*LargestValue=*/SecDls)
 };
 
 struct SectionRename {

@@ -77,6 +77,8 @@ static void printSwitchToSection(const MCAsmInfo &MAI, const MCSection &Section,
       OS << ",#exclude";
     if (Flags & ELF::SHF_TLS)
       OS << ",#tls";
+    if (Flags & ELF::SHF_DLS)
+      OS << ",#dls";
     OS << '\n';
     return;
   }
@@ -96,6 +98,8 @@ static void printSwitchToSection(const MCAsmInfo &MAI, const MCSection &Section,
     OS << 'S';
   if (Flags & ELF::SHF_TLS)
     OS << 'T';
+  if (Flags & ELF::SHF_DLS)
+    OS << 'D';
   if (Flags & ELF::SHF_LINK_ORDER)
     OS << 'o';
   if (Flags & ELF::SHF_GROUP)

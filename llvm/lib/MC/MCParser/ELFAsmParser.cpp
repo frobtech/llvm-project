@@ -291,6 +291,9 @@ static unsigned parseSectionFlags(const Triple &TT, StringRef flagsStr,
     case 'T':
       flags |= ELF::SHF_TLS;
       break;
+    case 'D':
+      flags |= ELF::SHF_DLS;
+      break;
     case 'c':
       if (TT.getArch() != Triple::xcore)
         return -1U;
@@ -356,6 +359,8 @@ unsigned ELFAsmParser::parseSunStyleSectionFlags() {
       flags |= ELF::SHF_WRITE;
     else if (flagId == "tls")
       flags |= ELF::SHF_TLS;
+    else if (flagId == "dls")
+      flags |= ELF::SHF_DLS;
     else
       return -1U;
 
@@ -522,6 +527,13 @@ bool ELFAsmParser::parseSectionArguments(bool IsPush, SMLoc loc) {
     Flags |= ELF::SHF_ALLOC | ELF::SHF_WRITE;
   else if (hasPrefix(SectionName, ".tdata") || hasPrefix(SectionName, ".tbss"))
     Flags |= ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_TLS;
+  else if (hasPrefix(SectionName, ".dlsdata") ||
+           hasPrefix(SectionName, ".dlsbss"))
+    Flags |= ELF::SHF_ALLOC | ELF::SHF_WRITE;
+
+  // Explicit flags for a DLS section name decide whether it has SHF_DLS, so
+  // that the compiler can emit a section of that name without DLS.
+  bool HasExplicitFlags = false;
 
   if (getLexer().is(AsmToken::Comma)) {
     Lex();
@@ -548,6 +560,7 @@ bool ELFAsmParser::parseSectionArguments(bool IsPush, SMLoc loc) {
     if (extraFlags == -1U)
       return TokError("unknown flag");
     Flags |= extraFlags;
+    HasExplicitFlags = true;
 
     bool Mergeable = Flags & ELF::SHF_MERGE;
     bool Group = Flags & ELF::SHF_GROUP;
@@ -586,6 +599,10 @@ EndStmt:
     return TokError("expected end of directive");
   Lex();
 
+  if (!HasExplicitFlags &&
+      (hasPrefix(SectionName, ".dlsdata") || hasPrefix(SectionName, ".dlsbss")))
+    Flags |= ELF::SHF_DLS;
+
   unsigned Type = ELF::SHT_PROGBITS;
 
   if (TypeName.empty()) {
@@ -596,6 +613,8 @@ EndStmt:
     else if (hasPrefix(SectionName, ".bss"))
       Type = ELF::SHT_NOBITS;
     else if (hasPrefix(SectionName, ".tbss"))
+      Type = ELF::SHT_NOBITS;
+    else if (hasPrefix(SectionName, ".dlsbss"))
       Type = ELF::SHT_NOBITS;
     else if (hasPrefix(SectionName, ".fini_array"))
       Type = ELF::SHT_FINI_ARRAY;

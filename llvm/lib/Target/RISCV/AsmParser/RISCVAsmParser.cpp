@@ -890,7 +890,8 @@ public:
     RISCV::Specifier VK = RISCV::S_None;
     return RISCVAsmParser::classifySymbolRef(getExpr(), VK) &&
            (VK == RISCV::S_LO || VK == RISCV::S_PCREL_LO ||
-            VK == RISCV::S_TPREL_LO || VK == ELF::R_RISCV_TLSDESC_LOAD_LO12 ||
+            VK == RISCV::S_TPREL_LO || VK == RISCV::S_DLS_LO ||
+            VK == ELF::R_RISCV_TLSDESC_LOAD_LO12 ||
             VK == ELF::R_RISCV_TLSDESC_ADD_LO12);
   }
 
@@ -4071,6 +4072,50 @@ static bool isZvvfmmScaleOpcode(unsigned Opcode) {
 bool RISCVAsmParser::validateInstruction(MCInst &Inst,
                                          OperandVector &Operands) {
   unsigned Opcode = Inst.getOpcode();
+
+  for (const MCOperand &MO : Inst) {
+    RISCV::Specifier VK = RISCV::S_None;
+    if (!MO.isExpr() || !classifySymbolRef(MO.getExpr(), VK) ||
+        VK != RISCV::S_DLS_LO)
+      continue;
+    switch (Opcode) {
+    case RISCV::ADDI:
+    case RISCV::LB:
+    case RISCV::LH:
+    case RISCV::LW:
+    case RISCV::LD:
+    case RISCV::LBU:
+    case RISCV::LHU:
+    case RISCV::LWU:
+    case RISCV::FLH:
+    case RISCV::FLW:
+    case RISCV::FLD:
+    case RISCV::FLQ:
+    case RISCV::SB:
+    case RISCV::SH:
+    case RISCV::SW:
+    case RISCV::SD:
+    case RISCV::FSH:
+    case RISCV::FSW:
+    case RISCV::FSD:
+    case RISCV::FSQ:
+      break;
+    default: {
+      SMLoc Loc = Operands.front()->getStartLoc();
+      for (const std::unique_ptr<MCParsedAsmOperand> &Op : Operands) {
+        const auto &ROp = static_cast<const RISCVOperand &>(*Op);
+        RISCV::Specifier OpVK = RISCV::S_None;
+        if (ROp.isExpr() && classifySymbolRef(ROp.getExpr(), OpVK) &&
+            OpVK == RISCV::S_DLS_LO) {
+          Loc = ROp.getStartLoc();
+          break;
+        }
+      }
+      return Error(Loc, "%dls_lo specifier is only valid for addi and scalar "
+                        "load/store instructions");
+    }
+    }
+  }
 
   if (Opcode == RISCV::PseudoVMSGEU_VX_M_T ||
       Opcode == RISCV::PseudoVMSGE_VX_M_T) {

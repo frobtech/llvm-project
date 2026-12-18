@@ -499,6 +499,15 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `SystemVersion.plist`, so implicitly built modules are rebuilt when the SDK
   is updated in place.
 
+- Added `-fdls` and `-fno-dls` to support the generic ELF Dynamically Linked
+  Storage (`DLS`) ABI on supported ELF targets.
+  In position-independent code, eligible writable globals are placed into
+  `SHF_DLS` sections (`.dlsdata` and `.dlsbss`, or a custom section given the
+  `SHF_DLS` flag) and accessed indirectly through the GOT so the dynamic loader
+  can relocate each module's writable data arena independently of its static
+  image load bias.
+  The macro `__DLS__` is predefined when it is in effect.
+
 - New option `-fmodules-validate-directory-dependencies` makes an implicitly
   built module out of date when a header is added to a directory it enumerated,
   such as an umbrella directory or the directory of an umbrella header, after it

@@ -4259,6 +4259,53 @@ to re-enable names for release builds of Clang.
 
 :::
 
+#### ELF Dynamically Linked Storage
+
+:::{option} -fdls
+
+Use ELF Dynamically Linked Storage (DLS) when compiling position-independent
+code for supported ELF targets.
+Eligible writable non-TLS global variables are placed into `SHF_DLS` sections
+(`.dlsdata` and `.dlsbss`, or a custom section named by a `section` attribute
+or `#pragma clang section` unless its name starts with `.`), and global
+variables that might be DLS are accessed indirectly via the GOT.
+Individual variables that must reside at a fixed link-time displacement from
+code can opt out with `[[clang::no_dls]]`.
+Under `-z dls`, combining `SHF_DLS` and non-`SHF_DLS` input sections into the
+same custom output section (for example, placing both a writable global and a
+constant or `[[clang::no_dls]]` global in the same custom section) is a link
+error; mark writable globals `[[clang::no_dls]]` when they share a non-DLS
+custom section.
+
+DLS needs support in the dynamic loader.
+When DLS is in effect for a link, the driver passes `-z dls` to the linker so
+that it keeps the `SHF_DLS` sections.
+Otherwise the linker turns them back into ordinary writable data, which is
+always valid, so objects and static libraries compiled with `-fdls` can be used
+in any link.
+The driver does this for targets that use the GNU-style linker invocation, such
+as Linux and Android.
+For other ELF targets `-fdls` affects compilation only, and `-z dls` must be
+passed to the linker explicitly (`-Wl,-z,dls`).
+
+`-fdls` applies to `-fPIC` code and to shared library links only.
+It has no effect when compiling non-PIC code or `-fPIE` code, and is not passed
+to `-static`, `-static-pie`, or `-r` links (which always preserve `SHF_DLS`
+sections).
+
+The macro `__DLS__` is predefined when DLS is in effect for a compilation, so
+that hand-written assembly can use GOT-indirect access to global variables.
+
+In debugging information, the address in the location of a DLS variable is an
+offset into the module's DLS storage rather than a link-time address, so a
+debugger needs DLS support to find such variables.
+:::
+
+:::{option} -fno-dls
+
+Do not use ELF Dynamically Linked Storage (default).
+:::
+
 ### Comment Parsing Options
 
 Clang parses Doxygen and non-Doxygen style documentation comments and attaches

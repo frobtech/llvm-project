@@ -180,6 +180,15 @@ void addSeparateSectionFlags(const llvm::Triple &Triple,
 // and TLSDESC, and TLSDESC is requested.
 bool isTLSDESCEnabled(const ToolChain &TC, const llvm::opt::ArgList &Args);
 
+/// Whether ELF Dynamically Linked Storage (-fdls) is supported for \p Triple.
+bool isDlsSupported(const llvm::Triple &Triple);
+
+/// Whether code compiled for a shared library (\p IsPIE false) or for a
+/// position-independent executable (\p IsPIE true) uses ELF Dynamically
+/// Linked Storage.
+bool isDlsEnabled(const llvm::Triple &Triple, const llvm::opt::ArgList &Args,
+                  bool IsPIE);
+
 /// \p EnvVar is split by system delimiter for environment variables.
 /// If \p ArgName is "-I", "-L", or an empty string, each entry from \p EnvVar
 /// is prefixed by \p ArgName then added to \p Args. Otherwise, for each

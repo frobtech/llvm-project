@@ -346,6 +346,13 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   const bool IsShared = Args.hasArg(options::OPT_shared);
   if (IsShared)
     CmdArgs.push_back("-shared");
+  // The linker reduces Dynamically Linked Storage to ordinary data unless it
+  // is told to keep it, which is done for a shared library built with -fdls.
+  if (IsShared && !IsStatic && !IsStaticPIE && !Args.hasArg(options::OPT_r) &&
+      isDlsEnabled(Triple, Args, /*IsPIE=*/false)) {
+    CmdArgs.push_back("-z");
+    CmdArgs.push_back("dls");
+  }
   bool IsPIE = false;
   if (IsStaticPIE) {
     CmdArgs.push_back("-static");

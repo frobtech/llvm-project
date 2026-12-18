@@ -1952,6 +1952,8 @@ void CodeGenModule::Release() {
     getModule().setPICLevel(static_cast<llvm::PICLevel::Level>(PLevel));
     if (Context.getLangOpts().PIE)
       getModule().setPIELevel(static_cast<llvm::PIELevel::Level>(PLevel));
+    if (CodeGenOpts.Dls && getTriple().isOSBinFormatELF())
+      getModule().setDls(true);
   }
 
   if (getCodeGenOpts().CodeModel.size() > 0) {

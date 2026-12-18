@@ -1,0 +1,63 @@
+## Check R_AARCH64_DLS_RELATIVE (0x409), R_AARCH64_AUTH_DLS_RELATIVE (0x415),
+## and DT_DLS_RELR decoding in llvm-readobj/readelf.
+
+# RUN: yaml2obj %s -o %t.so
+# RUN: llvm-readelf -r %t.so | FileCheck %s --check-prefix=AA64
+# RUN: llvm-readobj -r %t.so | FileCheck %s --check-prefix=AA64-LLVM
+
+# AA64:      0000000000002000  0000000000000409 R_AARCH64_DLS_RELATIVE    8
+# AA64-NEXT: 0000000000002008  0000000000000415 R_AARCH64_AUTH_DLS_RELATIVE 10
+
+# AA64-LLVM:      Section ({{[0-9]+}}) .rela.dyn {
+# AA64-LLVM-NEXT:   0x2000 R_AARCH64_DLS_RELATIVE - 0x8
+# AA64-LLVM-NEXT:   0x2008 R_AARCH64_AUTH_DLS_RELATIVE - 0x10
+# AA64-LLVM-NEXT: }
+# AA64-LLVM-NEXT: Section ({{[0-9]+}}) .relr.dls.dyn {
+# AA64-LLVM-NEXT:   0x2010 R_AARCH64_DLS_RELATIVE -
+# AA64-LLVM-NEXT: }
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_AARCH64
+Sections:
+  - Name:  .rela.dyn
+    Type:  SHT_RELA
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1000
+    Relocations:
+      - Offset: 0x2000
+        Type:   R_AARCH64_DLS_RELATIVE
+        Addend: 0x8
+      - Offset: 0x2008
+        Type:   R_AARCH64_AUTH_DLS_RELATIVE
+        Addend: 0x10
+  - Name:  .relr.dls.dyn
+    Type:  SHT_RELR
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1030
+    Entries: [ 0x0000000000002010 ]
+  - Name:  .dynamic
+    Type:  SHT_DYNAMIC
+    Flags: [ SHF_ALLOC, SHF_WRITE ]
+    Address: 0x1038
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1030
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+ProgramHeaders:
+  - Type:  PT_LOAD
+    Flags: [ PF_R ]
+    VAddr: 0x1000
+    FirstSec: .rela.dyn
+    LastSec:  .dynamic
+  - Type:  PT_DYNAMIC
+    Flags: [ PF_R, PF_W ]
+    VAddr: 0x1038
+    FirstSec: .dynamic
+    LastSec:  .dynamic

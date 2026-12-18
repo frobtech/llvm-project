@@ -3171,6 +3171,14 @@ Attributes may be set to communicate additional information about a global varia
 Unlike {ref}`function attributes <fnattrs>`, attributes on a global variable
 are grouped into a single {ref}`attribute group <attrgrp>`.
 
+`no-dls`
+:   This attribute opts a global variable out of ELF Dynamically Linked Storage
+    (`SHF_DLS`) when the `dls` module flag is enabled.
+    A definition carrying this attribute remains in standard `.data` or `.bss`
+    sections, and `dso_local` definitions or declarations carrying this
+    attribute may use direct PC-relative addressing rather than GOT-indirect
+    relocations.
+
 `no_sanitize_address`
 :   This attribute indicates that the global variable should not have
     AddressSanitizer instrumentation applied to it, because it was annotated
@@ -10036,6 +10044,28 @@ flags metadata, using the following key-value pairs:
       call to the checker function and then one to the target.
     * 2 --- CFG uses the "dispatch" mechanism. This calls a dispatcher
       function which both checks and then calls the target.
+```
+
+### Dynamically Linked Storage Module Flags Metadata
+
+The `dls` module flag (`ModFlagBehavior::Error`, value `i32 1`; omitted when
+disabled) enables the generic ELF Dynamically Linked Storage (`DLS`) ABI when
+compiling position-independent code (the PIC relocation model, for a shared
+object or a position-independent executable) on ELF targets.
+
+When enabled, eligible defined writable non-TLS global variables without an
+explicit section or the `no-dls` attribute are emitted into `.dlsdata` /
+`.dlsdata.<sym>` (`SHT_PROGBITS`) or `.dlsbss` / `.dlsbss.<sym>` (`SHT_NOBITS`)
+with `SHF_DLS`.
+Because the runtime arena for `PT_DLS` is allocated at a dynamic bias
+independent of the module's load bias, all accesses to eligible definitions and
+non-opted-out declarations (including `hidden`, `dso_local`, `common`, and
+`available_externally` globals) use GOT-indirect relocations rather than direct
+PC-relative relocations.
+
+```llvm
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"dls", i32 1}
 ```
 
 ### Other Module Flags

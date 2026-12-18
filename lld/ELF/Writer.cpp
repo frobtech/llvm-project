@@ -12,6 +12,7 @@
 #include "BPSectionOrderer.h"
 #include "CallGraphSort.h"
 #include "Config.h"
+#include "DlsRelax.h"
 #include "InputFiles.h"
 #include "LinkerScript.h"
 #include "MapFile.h"
@@ -412,6 +413,10 @@ static bool shouldKeepInSymtab(Ctx &ctx, const Defined &sym) {
   if (ctx.arg.discard == DiscardPolicy::None)
     return true;
   if (ctx.arg.discard == DiscardPolicy::All)
+    return false;
+
+  if (!ctx.arg.copyRelocs && sym.isLocal() && sym.type == STT_NOTYPE &&
+      sym.getName().starts_with(DlsGotMarkerPrefix))
     return false;
 
   // In ELF assembly .L symbols are normally discarded by the assembler.
@@ -1552,6 +1557,7 @@ void Writer::finalizeAddressDependentContent() {
     bool changed = ctx.target->needsThunks
                        ? tc.createThunks(pass, ctx.outputSections)
                        : ctx.target->relaxOnce(pass);
+    changed |= relaxDlsNonDlsGroups(ctx);
     bool spilled = ctx.script->spillSections();
     changed |= spilled;
     ++pass;
@@ -2059,6 +2065,9 @@ void Writer::finalizeSections() {
 
   if (!ctx.arg.relocatable && !ctx.arg.oFormatBinary)
     addDlsVerneed(ctx);
+
+  if (!ctx.arg.relocatable)
+    finalizeDlsGotAndSentinel(ctx);
 
   removeUnusedSyntheticSections(ctx);
   if (ctx.in.dlsRelrDyn && ctx.in.dlsRelrDyn->isNeeded()) {

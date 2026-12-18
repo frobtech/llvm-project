@@ -19,6 +19,7 @@
 #include "X86TargetMachine.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
@@ -37,6 +38,7 @@
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -10713,7 +10715,8 @@ X86InstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
       {MO_TLVP, "x86-tlvp"},
       {MO_TLVP_PIC_BASE, "x86-tlvp-pic-base"},
       {MO_SECREL, "x86-secrel"},
-      {MO_COFFSTUB, "x86-coffstub"}};
+      {MO_COFFSTUB, "x86-coffstub"},
+      {MO_DLS, "x86-dls"}};
   return ArrayRef(TargetFlags);
 }
 
@@ -10856,6 +10859,13 @@ outliner::InstrType X86InstrInfo::getOutliningTypeImpl(
       MI.getDesc().hasImplicitUseOfPhysReg(X86::RIP) ||
       MI.getDesc().hasImplicitDefOfPhysReg(X86::RIP))
     return outliner::InstrType::Illegal;
+
+  if (const MCSymbol *Sym = MI.getPreInstrSymbol();
+      Sym && Sym->getName().starts_with(ELF::DlsGotMarkerPrefix))
+    return outliner::InstrType::Illegal;
+  for (const MachineOperand &MO : MI.operands())
+    if (MO.getTargetFlags() == X86II::MO_DLS)
+      return outliner::InstrType::Illegal;
 
   // Don't outline CFI instructions.
   if (MI.isCFIInstruction())

@@ -969,6 +969,28 @@ omit the unpacked fail-fast
 sentinel relocation when all DLS dynamic relocations fit in
 .Dv DT_DLS_RELR .
 .Pp
+.It Cm dls-relax
+Enable DLS GOT-slot anchor sharing under
+.Cm dls
+and direct PC-relative GOT-load folding under
+.Cm nodls
+(default when
+.Fl -relax
+is enabled).
+In hand-written assembly using
+.Li .dls_got_*
+markers, every reaching use of the page or pointer register must carry the
+corresponding DLS relocation and the register must be dead afterwards;
+otherwise folding under
+.Cm dls
+or
+.Cm nodls
+is invalid.
+.Pp
+.It Cm nodls-relax
+Disable DLS GOT-slot anchor sharing and non-DLS marker-guided GOT-load folding
+without disabling other target linker relaxations.
+.Pp
 .It Cm nosectionheader
 Don't generate the section header table.
 .Pp

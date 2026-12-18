@@ -78,6 +78,7 @@ extern "C" LLVM_C_ABI void LLVMInitializeX86Target() {
   initializeMachineKCFILegacyPass(PR);
   initializeX86LowerTileCopyLegacyPass(PR);
   initializeX86ExpandPseudoLegacyPass(PR);
+  initializeX86DlsGotRelaxationLegacyPass(PR);
   initializeX86DomainReassignmentLegacyPass(PR);
   initializeX86AvoidSFBLegacyPass(PR);
   initializeX86AvoidTrailingCallLegacyPassPass(PR);
@@ -564,6 +565,10 @@ void X86PassConfig::addPreEmitPass() {
   }
   addPass(createX86CompressEVEXLegacyPass());
   addPass(createX86InsertX87WaitLegacyPass());
+  if (TM->getTargetTriple().isOSBinFormatELF() &&
+      TM->getTargetTriple().isX86_64() && TM->getProgramPointerSize() == 8 &&
+      TM->getRelocationModel() == Reloc::PIC_)
+    addPass(createX86DlsGotRelaxationLegacyPass());
 
   if (TM->getTargetTriple().isLFI())
     addPass(createX86LFIRewritePass());

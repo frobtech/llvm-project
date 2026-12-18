@@ -68,6 +68,7 @@ static X86_64RelType getType64(MCFixupKind Kind, X86::Specifier &Specifier,
     return RT64_64;
   case X86::reloc_signed_4byte:
   case X86::reloc_signed_4byte_relax:
+  case X86::reloc_dls_disp32:
     if (Specifier == X86::S_None && !IsPCRel)
       return RT64_32S;
     return RT64_32;
@@ -161,6 +162,12 @@ unsigned X86ELFObjectWriter::getRelocType64(SMLoc Loc, X86::Specifier Specifier,
       llvm_unreachable("Unimplemented");
     }
     llvm_unreachable("unexpected relocation type!");
+  case X86::S_DLS:
+    if (IsPCRel || Kind != X86::reloc_dls_disp32) {
+      reportError(Loc, "unsupported relocation type");
+      return ELF::R_X86_64_NONE;
+    }
+    return ELF::R_X86_64_DLS_DISP32;
   case X86::S_DTPOFF:
     assert(!IsPCRel);
     switch (Type) {
@@ -288,6 +295,8 @@ unsigned X86ELFObjectWriter::getRelocType32(SMLoc Loc, X86::Specifier Specifier,
       break;
     assert(!IsPCRel);
     return ELF::R_386_TLS_LE_32;
+  case X86::S_DLS:
+    break;
   case X86::S_DTPOFF:
     if (Type != RT32_32)
       break;
@@ -386,7 +395,10 @@ unsigned X86ELFObjectWriter::getRelocType(const MCFixup &Fixup,
 
 bool X86ELFObjectWriter::needsRelocateWithSymbol(const MCValue &V,
                                                  unsigned Type) const {
+  if (getEMachine() == ELF::EM_X86_64 && Type == ELF::R_X86_64_DLS_DISP32)
+    return true;
   switch (V.getSpecifier()) {
+  case X86::S_DLS:
   case X86::S_GOT:
   case X86::S_PLT:
   case X86::S_GOTPCREL:

@@ -453,6 +453,7 @@ struct Config {
   bool zPacPlt;
   bool zDls = false;
   bool zDlsNoSentinel = false;
+  bool zDlsRelax = true;
   bool zRelro;
   bool noDynamicLinker = false;
   bool zRodynamic;
@@ -776,6 +777,7 @@ struct Ctx : CommonLinkerContext {
   std::atomic<bool> reportedMissingDlsPhdr{false};
   // True if any unpacked R_*_DLS_RELATIVE relocation was added to .rela.dyn.
   std::atomic<bool> hasDlsRelativeReloc{false};
+  struct DlsRelaxState *dlsRelax = nullptr;
   // True if all native vtable symbols have corresponding type info symbols
   // during LTO.
   bool ltoAllVtablesHaveTypeInfos = false;

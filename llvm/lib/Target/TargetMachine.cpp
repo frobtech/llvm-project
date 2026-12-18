@@ -144,12 +144,12 @@ static bool isDlsStorage(const TargetMachine &TM, const GlobalVariable &GVar) {
   return Name.empty() || isDlsSectionName(Name);
 }
 
-static bool mayUseDls(const TargetMachine &TM, const GlobalValue *GV) {
+bool TargetMachine::mayUseDls(const GlobalValue *GV) const {
   if (!GV)
     return false;
-  if (!TM.getTargetTriple().isOSBinFormatELF())
+  if (!getTargetTriple().isOSBinFormatELF())
     return false;
-  if (TM.getRelocationModel() != Reloc::PIC_)
+  if (getRelocationModel() != Reloc::PIC_)
     return false;
   const Module *M = GV->getParent();
   if (!M || !M->getDls())
@@ -159,7 +159,7 @@ static bool mayUseDls(const TargetMachine &TM, const GlobalValue *GV) {
       GVar->hasAttribute("no-dls") ||
       isLinkerReservedNonDlsSymbol(GVar->getName()))
     return false;
-  return isDlsStorage(TM, *GVar);
+  return isDlsStorage(*this, *GVar);
 }
 
 bool TargetMachine::isLargeDataSize(uint64_t Size) const {
@@ -208,7 +208,7 @@ bool TargetMachine::isLargeGlobalValue(const GlobalValue *GVal) const {
     return getCodeModel() == CodeModel::Large;
   }
 
-  if (GV->isThreadLocal() || mayUseDls(*this, GV))
+  if (GV->isThreadLocal() || mayUseDls(GV))
     return false;
 
   // For x86-64, we treat an explicit GlobalVariable small code model to mean
@@ -311,7 +311,7 @@ static TLSModel::Model getSelectedTLSModel(const GlobalValue *GV) {
 }
 
 bool TargetMachine::shouldUseDls(const GlobalValue *GV) const {
-  if (!mayUseDls(*this, GV))
+  if (!mayUseDls(GV))
     return false;
   const auto *GVar = cast<GlobalVariable>(GV->getAliaseeObject());
   return !GVar->isDeclarationForLinker() && !GVar->hasCommonLinkage() &&
@@ -338,7 +338,7 @@ bool TargetMachine::shouldAssumeDSOLocal(const GlobalValue *GV) const {
   // that may resolve to SHF_DLS definitions in another TU) live at a
   // runtime-allocated arena bias independent of the module's code segment and
   // must always be addressed via GOT relocations.
-  if (mayUseDls(*this, GV))
+  if (mayUseDls(GV))
     return false;
 
   // If the IR producer requested that this GV be treated as dso local, obey.

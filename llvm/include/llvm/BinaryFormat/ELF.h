@@ -1919,6 +1919,13 @@ enum {
 
 constexpr unsigned CREL_HDR_ADDEND = 4;
 
+/// Prefix constants for local STT_NOTYPE marker labels emitted on DLS GOT
+/// access roots (.dls_got_load*, .dls_got_page*, .dls_got_hi*).
+inline constexpr StringLiteral DlsGotMarkerPrefix = ".dls_got_";
+inline constexpr StringLiteral DlsGotLoadMarkerPrefix = ".dls_got_load";
+inline constexpr StringLiteral DlsGotPageMarkerPrefix = ".dls_got_page";
+inline constexpr StringLiteral DlsGotHiMarkerPrefix = ".dls_got_hi";
+
 /// Convert an architecture name into ELF's e_machine value.
 LLVM_ABI uint16_t convertArchNameToEMachine(StringRef Arch);
 

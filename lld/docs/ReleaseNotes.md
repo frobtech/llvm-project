@@ -29,7 +29,7 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 
 ### ELF Improvements
 
-* Added `-z dls`, `-z nodls`, and `-z dls-no-sentinel` to support generic ELF Dynamically Linked Storage (`SHF_DLS` / `PT_DLS`, `DT_DLS_RELR`, `SHN_DLS`, and `R_*_DLS_RELATIVE`).
+* Added `-z dls`, `-z nodls`, `-z dls-no-sentinel`, `-z dls-relax`, and `-z nodls-relax` to support generic ELF Dynamically Linked Storage (`SHF_DLS` / `PT_DLS`, `DT_DLS_RELR`, `SHN_DLS`, `R_*_DLS_RELATIVE`, and DLS GOT-slot anchor sharing / non-DLS PC-relative folding).
   `-z dls` must be requested explicitly because it needs support in the dynamic loader; the default, `-z nodls`, strips `SHF_DLS` and folds `.dlsdata` and `.dlsbss` back into `.data` and `.bss`.
 * Added `--pass-plugin-arg=<plugin>,<arg>`, which passes `<arg>` to the pass plugin named `<plugin>`.
 * `--mmap-output-file` and `--no-mmap-output-file` were swapped in LLVM 21 and 22.

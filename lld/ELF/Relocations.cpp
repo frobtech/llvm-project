@@ -27,6 +27,7 @@
 
 #include "Relocations.h"
 #include "Config.h"
+#include "DlsRelax.h"
 #include "InputFiles.h"
 #include "LinkerScript.h"
 #include "OutputSections.h"
@@ -1494,6 +1495,11 @@ void elf::postScanRelocations(Ctx &ctx) {
   };
 
   ctx.target->finalizeRelocScan();
+  // Discover R_DLS_RELAX marker groups and clear premature NEEDS_GOT flags on
+  // relaxable candidates before the loops below materialize GOT slots.
+  // Finalizing `.relr.dls.dyn` and peeling its R_*_DLS_RELATIVE sentinel runs
+  // later in finalizeDlsGotAndSentinel once shared anchor GOT slots are added.
+  prepareDlsGotRelaxation(ctx);
 
   GotSection *got = ctx.in.got.get();
   if (ctx.needsTlsLd.load(std::memory_order_relaxed) && got->addTlsIndex()) {
@@ -1517,56 +1523,6 @@ void elf::postScanRelocations(Ctx &ctx) {
 
   if (needsTlsIe)
     ctx.hasTlsIe.store(true, std::memory_order_relaxed);
-
-  if (ctx.in.dlsRelrDyn) {
-    ctx.in.dlsRelrDyn->finalizeContents();
-    const bool hasLiveDls =
-        llvm::any_of(ctx.inputSections, [](InputSection *s) {
-          return s->isLive() && (s->flags & SHF_ALLOC) && (s->flags & SHF_DLS);
-        });
-    if (hasLiveDls && !ctx.arg.relocatable && !ctx.arg.zDlsNoSentinel &&
-        ctx.hasDynsym &&
-        !ctx.hasDlsRelativeReloc.load(std::memory_order_relaxed)) {
-      if (ctx.target->dlsRelativeRel == 0) {
-        Err(ctx) << "target does not support R_*_DLS_RELATIVE relocations";
-      } else {
-        auto &packed = ctx.in.dlsRelrDyn->relocs;
-        if (!packed.empty()) {
-          // Deterministically select the last relocation in canonical
-          // (inputSectionIndex, offset) order so output is independent of
-          // parallel scan thread scheduling.
-          DenseMap<const InputSection *, size_t> secOrder;
-          secOrder.reserve(ctx.inputSections.size());
-          for (size_t i = 0, e = ctx.inputSections.size(); i != e; ++i)
-            secOrder[ctx.inputSections[i]] = i;
-          auto best = llvm::max_element(packed, [&](const RelativeReloc &a,
-                                                    const RelativeReloc &b) {
-            return std::make_tuple(secOrder.lookup(a.inputSec),
-                                   a.inputSec->relocs()[a.relocIdx].offset) <
-                   std::make_tuple(secOrder.lookup(b.inputSec),
-                                   b.inputSec->relocs()[b.relocIdx].offset);
-          });
-          InputSection &isec = *best->inputSec;
-          Relocation &r = isec.relocs()[best->relocIdx];
-          ctx.in.relaDyn->addReloc({ctx.target->dlsRelativeRel, &isec, r.offset,
-                                    false, *r.sym, r.addend, r.expr});
-          if (!ctx.arg.writeAddends)
-            r.expr = R_NONE;
-          packed.erase(best);
-        } else {
-          // Module defines SHF_DLS symbols without any local DLS relocations
-          // (for example, exported data referenced only via GLOB_DAT or
-          // dlsym): allocate a dedicated GOT slot for the fail-fast
-          // R_*_DLS_RELATIVE sentinel.
-          uint64_t off = ctx.in.got->addDlsSentinelEntry();
-          ctx.in.relaDyn->addReloc({ctx.target->dlsRelativeRel,
-                                    ctx.in.got.get(), off, false, *ctx.dummySym,
-                                    0, R_ADDEND});
-        }
-        ctx.hasDlsRelativeReloc.store(true, std::memory_order_relaxed);
-      }
-    }
-  }
 
   if (ctx.arg.branchToBranch)
     ctx.target->applyBranchToBranchOpt();

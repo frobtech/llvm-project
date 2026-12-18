@@ -6,12 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "DlsRelax.h"
 #include "InputFiles.h"
 #include "OutputSections.h"
 #include "RelocScan.h"
 #include "Symbols.h"
 #include "SyntheticSections.h"
 #include "Target.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/ELFAttributes.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/RISCVAttributeParser.h"
@@ -47,6 +49,7 @@ public:
   void relocate(uint8_t *loc, const Relocation &rel,
                 uint64_t val) const override;
   void relocateAlloc(InputSection &sec, uint8_t *buf) const override;
+  const DlsRelaxHooks *getDlsRelaxHooks() const override;
   bool relaxOnce(int pass) const override;
   bool synthesizeAlignForInput(uint64_t &dot, InputSection *sec);
   template <class ELFT> void finalizeSynthesizeAligns();
@@ -58,7 +61,6 @@ public:
   // r_offset and r_addend pairs.
   SmallVector<std::pair<uint64_t, uint64_t>, 0> synthesizedAligns;
 };
-
 } // end anonymous namespace
 
 // These are internal relocation numbers for GP/X0 relaxation. They aren't part
@@ -385,6 +387,15 @@ void RISCV::scanSectionImpl(InputSection &sec, ArrayRef<ELF64LE::Rela> rels,
     case R_RISCV_PCREL_LO12_S:
       expr = RE_RISCV_PC_INDIRECT;
       break;
+
+    // DLS relaxation relocations: these reference a local `.dls_got_load*`
+    // marker symbol rather than the target global directly. Record them as
+    // R_DLS_RELAX and skip normal GOT/PLT scanning; prepareDlsGotRelaxation
+    // validates their linkage and applyDlsRelaxations patches the encodings.
+    case R_RISCV_DLS_LO12_I:
+    case R_RISCV_DLS_LO12_S:
+      sec.addReloc({R_DLS_RELAX, type, offset, addend, &sym});
+      continue;
 
     // PLT-generating relocations:
     case R_RISCV_CALL:
@@ -927,6 +938,11 @@ void RISCV::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     }
     relocate(loc, rel, val);
   }
+  // Patch DLS relaxation groups after standard relocations so dependent
+  // R_RISCV_DLS_LO12_{I,S} instructions and suppressed non-DLS GOT sequences
+  // are finalized on top of the relocated section contents.
+  if (ctx.dlsRelax)
+    applyDlsRelaxations(ctx, sec, buf);
 }
 
 void elf::initSymbolAnchors(Ctx &ctx) {
@@ -1717,6 +1733,520 @@ void elf::mergeRISCVAttributesSections(Ctx &ctx) {
   // Add the merged section.
   ctx.inputSections.insert(ctx.inputSections.begin() + place,
                            mergeAttributesSection(ctx, sections));
+}
+
+namespace {
+// Target-specific Dynamically Linked Storage (DLS) GOT relaxation hooks for
+// RISC-V.
+//
+// The compiler marks eligible PIC GOT sequences with local marker symbols
+// linking three layers in the same InputSection:
+//   1. Root `auipc Rd_hi, %got_pcrel_hi(sym)` (R_RISCV_GOT_HI20), labeled by a
+//      local `.dls_got_hi*` symbol.
+//   2. One or more GOT loads `ld`/`lw Rt_load, %pcrel_lo(.dls_got_hi*)(Rd_hi)`
+//      (R_RISCV_PCREL_LO12_I), each labeled by a local `.dls_got_load*`
+//      symbol. A single `auipc` may feed multiple GOT loads.
+//   3. Dependent 32-bit I-type or S-type instructions using `Rt_load` as `rs1`
+//      with `%dls_lo(.dls_got_load* + field_off)` (R_RISCV_DLS_LO12_I or
+//      R_RISCV_DLS_LO12_S).
+//
+// Depending on the target symbol and linker flags, the generic DlsRelax driver
+// resolves each group into one of three modes:
+//   - DlsAnchor: Redirects the root `auipc` to a shared GOT[anchor_k] slot
+//     holding `anchor_va + 2048` and encodes `delta + field_off - 2048` into
+//     each dependent instruction's signed 12-bit immediate.
+//   - UnrelaxedGot: Retains GOT[target] (`delta = 0`) and encodes the plain
+//     `field_off` into each dependent instruction.
+//   - NonDlsZeroGot: Eliminates the GOT entry and GOT load for non-SHF_DLS (or
+//     -z nodls) local definitions by folding the sequence into direct
+//     PC-relative `auipc` + 12-bit offset instructions (primary form) or
+//     `auipc` + `addi` address materialization (secondary fallback).
+class RISCVDlsRelaxHooks final : public DlsRelaxHooks {
+public:
+  RISCVDlsRelaxHooks() {
+    // RISC-V I-type and S-type immediates are signed 12-bit integers in
+    // [-2048, +2047]. Because intra-PT_DLS deltas `off(target) - off(anchor)`
+    // are non-negative, biasing each shared anchor slot by +2048 (0x800) maps
+    // offsets in [0, 4095] to biased immediates in [-2048, +2047], utilizing
+    // the full 4 KiB window instead of wasting the negative half.
+    anchorMaxSpan = 4095;
+    anchorBias = 0x800;
+    // RISC-V GOT loads carry R_RISCV_PCREL_LO12_I referencing the root `auipc`.
+    // Suppress those relocations alongside the root R_RISCV_GOT_HI20 when
+    // entering NonDlsZeroGot so standard relocateAlloc does not clobber the
+    // rewritten instructions.
+    suppressLoadRelocsForNonDls = true;
+  }
+
+  // Discover and validate all DLS relaxation groups in `sec`, linking each
+  // R_RISCV_DLS_LO12_{I,S} dependent use back through its `.dls_got_load*`
+  // marker and GOT load to the root `auipc` (R_RISCV_GOT_HI20).
+  void buildSectionGroups(Ctx &ctx, InputSection &sec, size_t secIdx,
+                          DlsRelaxState &state) const override {
+    MutableArrayRef<Relocation> relocs = sec.relocs();
+    ArrayRef<uint8_t> data = sec.content();
+
+    // Index `auipc` (R_RISCV_GOT_HI20) and GOT load (R_RISCV_PCREL_LO12_I)
+    // relocations by section offset so marker symbols resolve in O(1) time.
+    DenseMap<uint64_t, size_t> hiRelAtOff;
+    DenseMap<uint64_t, size_t> pcrelLoAtOff;
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      if (relocs[i].type == R_RISCV_GOT_HI20)
+        hiRelAtOff.try_emplace(relocs[i].offset, i);
+      else if (relocs[i].type == R_RISCV_PCREL_LO12_I)
+        pcrelLoAtOff.try_emplace(relocs[i].offset, i);
+    }
+
+    // Maps an `auipc` relocation index to its DlsGroupTree index (allowing
+    // multiple GOT loads to share one `auipc` root), caches validated or
+    // failed load nodes by offset, and tracks which R_RISCV_PCREL_LO12_I
+    // relocations belong to a discovered group.
+    DenseMap<size_t, uint32_t> treeForHiIdx;
+    DenseMap<uint64_t, std::pair<uint32_t, uint32_t>> loadNodeAtOff;
+    DenseSet<size_t> registeredLoadRelIdxs;
+
+    // Resolve `loadOff` (from a `.dls_got_load*` marker) to its (treeIdx,
+    // loadNodeIdx) pair, validating both the GOT load instruction and its
+    // paired `auipc` root on first encounter. Returns {UINT32_MAX, UINT32_MAX}
+    // on validation failure.
+    auto getOrCreateLoadNode =
+        [&](uint64_t loadOff, uint64_t errOff,
+            const Symbol *loadSymForDiag) -> std::pair<uint32_t, uint32_t> {
+      auto existing = loadNodeAtOff.find(loadOff);
+      if (existing != loadNodeAtOff.end())
+        return existing->second;
+
+      auto loIt = pcrelLoAtOff.find(loadOff);
+      if (loIt == pcrelLoAtOff.end() || loadOff + 4 > data.size()) {
+        if (loadSymForDiag)
+          Err(ctx) << sec.getLocation(errOff) << ": target '" << loadSymForDiag
+                   << "' does not have an R_RISCV_PCREL_LO12_I GOT load";
+        return {UINT32_MAX, UINT32_MAX};
+      }
+
+      // Validate the GOT load encoding: mask 0x707f isolates `funct3`
+      // (bits [14:12]) and `opcode` (bits [6:0]). RV64 uses `ld` (LOAD 0x03,
+      // funct3 0b011 -> 0x3003) and RV32 uses `lw` (LOAD 0x03, funct3 0b010
+      // -> 0x2003). Extract `rd` (bits [11:7]) and `rs1` (bits [19:15]); a
+      // load targeting x0 cannot hold a pointer.
+      size_t loadRelIdx = loIt->second;
+      const Relocation &loadRel = relocs[loadRelIdx];
+      uint32_t loadInsn = read32le(data.data() + loadOff);
+      uint32_t expectedLoadOpc = ctx.arg.is64 ? 0x3003u : 0x2003u;
+      uint8_t rtLoad = (loadInsn >> 7) & 0x1fu;
+      uint8_t rsLoad = (loadInsn >> 15) & 0x1fu;
+      if (loadRel.addend != 0 || (loadInsn & 0x707fu) != expectedLoadOpc ||
+          rtLoad == 0) {
+        if (loadSymForDiag)
+          Err(ctx) << sec.getLocation(errOff) << ": target '" << loadSymForDiag
+                   << "' is not a valid pointer-sized GOT load instruction";
+        return {UINT32_MAX, UINT32_MAX};
+      }
+
+      // Follow the R_RISCV_PCREL_LO12_I symbol to the local `.dls_got_hi*`
+      // marker and verify it points to an `auipc` (opcode 0x17) in the same
+      // section carrying R_RISCV_GOT_HI20 whose `rd` (bits [11:7]) feeds the
+      // GOT load's `rs1`.
+      auto *hiSym = dyn_cast_or_null<Defined>(loadRel.sym);
+      if (!hiSym || !hiSym->isLocal() || hiSym->section != &sec) {
+        if (loadSymForDiag)
+          Err(ctx) << sec.getLocation(loadOff)
+                   << ": GOT load must reference a local AUIPC marker in the "
+                      "same section";
+        return {UINT32_MAX, UINT32_MAX};
+      }
+      uint64_t hiOff = hiSym->value;
+      auto hiIt = hiRelAtOff.find(hiOff);
+      if (hiIt == hiRelAtOff.end() || hiOff + 4 > data.size()) {
+        if (loadSymForDiag)
+          Err(ctx) << sec.getLocation(loadOff) << ": AUIPC marker '" << hiSym
+                   << "' does not have an R_RISCV_GOT_HI20 relocation";
+        return {UINT32_MAX, UINT32_MAX};
+      }
+      uint32_t hiInsn = read32le(data.data() + hiOff);
+      uint8_t rdHi = (hiInsn >> 7) & 0x1fu;
+      if ((hiInsn & 0x7fu) != 0x17u || rdHi == 0 || rdHi != rsLoad) {
+        if (loadSymForDiag)
+          Err(ctx) << sec.getLocation(loadOff)
+                   << ": GOT load base register does not match AUIPC "
+                      "destination";
+        return {UINT32_MAX, UINT32_MAX};
+      }
+
+      // Create the root DlsGroupTree on the first GOT load for this `auipc`,
+      // or attach to the existing tree when multiple loads share one `auipc`.
+      size_t hiRelIdx = hiIt->second;
+      const Relocation &hiRel = relocs[hiRelIdx];
+      auto [tIt, inserted] = treeForHiIdx.try_emplace(hiRelIdx, 0);
+      if (inserted) {
+        uint32_t treeIdx = state.trees.size();
+        tIt->second = treeIdx;
+
+        DlsGroupTree tree;
+        tree.sec = &sec;
+        tree.secOrderIdx = secIdx;
+        tree.rootRelocIdx = hiRelIdx;
+        tree.origRootExpr = hiRel.expr;
+        tree.target = hiRel.sym;
+        tree.gotAddend = hiRel.addend;
+        tree.rootReg = rdHi;
+        tree.gotSym = hiRel.sym;
+
+        state.trees.push_back(std::move(tree));
+        state.secTrees[&sec].push_back(treeIdx);
+      }
+
+      uint32_t treeIdx = tIt->second;
+      DlsGroupTree &tree = state.trees[treeIdx];
+      uint32_t loadNodeIdx = tree.loads.size();
+      DlsLoadNode load;
+      load.labelOff = loadOff;
+      load.loadRelocIdx = loadRelIdx;
+      load.origLoadExpr = loadRel.expr;
+      load.rPtr = rtLoad;
+      tree.loads.push_back(std::move(load));
+
+      registeredLoadRelIdxs.insert(loadRelIdx);
+      std::pair<uint32_t, uint32_t> res{treeIdx, loadNodeIdx};
+      loadNodeAtOff.try_emplace(loadOff, res);
+      return res;
+    };
+
+    // Walk all R_RISCV_DLS_LO12_{I,S} relocations (tagged R_DLS_RELAX during
+    // section scanning), bind each to its GOT load node, and validate its
+    // instruction format and base register.
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      Relocation &dep = relocs[i];
+      if (dep.expr != R_DLS_RELAX)
+        continue;
+      // Clear R_DLS_RELAX so standard relocateAlloc skips this entry;
+      // applyDlsRelaxations will patch the immediate field later.
+      dep.expr = R_NONE;
+
+      if (dep.offset + 4 > data.size()) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " offset is out of bounds";
+        continue;
+      }
+      auto *loadSym = dyn_cast_or_null<Defined>(dep.sym);
+      if (!loadSym || !loadSym->isLocal() || loadSym->section != &sec) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " must reference a local marker symbol in the same section";
+        continue;
+      }
+      auto [treeIdx, loadNodeIdx] =
+          getOrCreateLoadNode(loadSym->value, dep.offset, loadSym);
+      if (treeIdx == UINT32_MAX) {
+        // Memoize the invalid load offset so subsequent dependents targeting
+        // the same broken marker do not emit duplicate diagnostics.
+        loadNodeAtOff.try_emplace(loadSym->value,
+                                  std::make_pair(UINT32_MAX, UINT32_MAX));
+        continue;
+      }
+      if (!isInt<32>(dep.addend)) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " addend out of range: " << dep.addend;
+        state.trees[treeIdx].valid = false;
+        continue;
+      }
+
+      // Verify the dependent instruction is an uncompressed 32-bit encoding
+      // (bits [1:0] == 0b11) with an opcode whose immediate field matches the
+      // relocation format:
+      //   - R_RISCV_DLS_LO12_S (S-type immediate in [31:25] and [11:7]):
+      //     STORE (0x23) and STORE-FP (0x27).
+      //   - R_RISCV_DLS_LO12_I (I-type immediate in [31:20]):
+      //     LOAD (0x03), LOAD-FP (0x07), OP-IMM (0x13, e.g., addi),
+      //     OP-IMM-32 (0x1b, e.g., addiw), and JALR (0x67).
+      // All other opcodes are rejected to avoid corrupting non-offset bitfields
+      // or instructions without a compatible 12-bit signed immediate.
+      uint32_t insn = read32le(data.data() + dep.offset);
+      uint32_t opcode = insn & 0x7fu;
+      bool validInsn = (insn & 0x3u) == 0x3u;
+      if (dep.type == R_RISCV_DLS_LO12_S) {
+        validInsn = validInsn && (opcode == 0x23u || opcode == 0x27u);
+      } else {
+        validInsn = validInsn &&
+                    (opcode == 0x03u || opcode == 0x07u || opcode == 0x13u ||
+                     opcode == 0x1bu || opcode == 0x67u);
+      }
+      if (!validInsn) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": invalid instruction for "
+                 << dep.type;
+        state.trees[treeIdx].valid = false;
+        continue;
+      }
+      // Verify `rs1` (bits [19:15]) matches the GOT load's destination `rPtr`
+      // so the dependent instruction genuinely addresses via the loaded slot.
+      uint8_t rs1 = (insn >> 15) & 0x1fu;
+      if (rs1 != state.trees[treeIdx].loads[loadNodeIdx].rPtr) {
+        Err(ctx) << sec.getLocation(dep.offset) << ": relocation " << dep.type
+                 << " base register does not match target GOT load destination";
+        state.trees[treeIdx].valid = false;
+        continue;
+      }
+      state.trees[treeIdx].loads[loadNodeIdx].deps.push_back(
+          {i, dep.type, dep.addend, 0});
+    }
+
+    // Disqualify any tree whose `auipc` root is also referenced by an unmarked
+    // R_RISCV_PCREL_LO12_{I,S}; redirecting or folding that `auipc` away from
+    // GOT[target] would corrupt the unmarked user.
+    if (!treeForHiIdx.empty()) {
+      for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+        const Relocation &r = relocs[i];
+        if ((r.type != R_RISCV_PCREL_LO12_I &&
+             r.type != R_RISCV_PCREL_LO12_S) ||
+            registeredLoadRelIdxs.contains(i))
+          continue;
+        if (auto *hiSym = dyn_cast_or_null<Defined>(r.sym))
+          if (hiSym->isLocal() && hiSym->section == &sec)
+            if (auto hiIt = hiRelAtOff.find(hiSym->value);
+                hiIt != hiRelAtOff.end())
+              if (auto tIt = treeForHiIdx.find(hiIt->second);
+                  tIt != treeForHiIdx.end())
+                state.trees[tIt->second].eligible = false;
+      }
+    }
+  }
+
+  // Pre-layout static filter for NonDlsZeroGot eligibility. A single dependent
+  // use can fold an addend outside signed 12-bit range directly into the
+  // primary `auipc` + `lo12` displacement, whereas a multi-use load with an
+  // out-of-range addend cannot fall back to the secondary `auipc` + `addi`
+  // form (which encodes raw `dep.addend` in each dependent instruction).
+  bool canStaticallyFoldNonDls(const DlsGroupTree &tree) const override {
+    for (const DlsLoadNode &load : tree.loads)
+      for (const DlsDepUse &dep : load.deps)
+        if (!isInt<12>(dep.addend) && load.deps.size() > 1)
+          return false;
+    return true;
+  }
+
+  // Check whether `dep` can reach `target + dep.addend` from a biased
+  // GOT[anchor_k] slot (`anchorVA + 0x800`) at intra-PT_DLS offset `delta`.
+  // The encoded immediate is `(dep.addend + delta) - 0x800`, which must fit in
+  // signed 12 bits [-2048, +2047] without signed addition overflow.
+  bool canDepUseDlsDelta(const DlsDepUse &dep, int64_t delta) const override {
+    int64_t finalOff = 0;
+    if (llvm::AddOverflow(dep.addend, delta, finalOff))
+      return false;
+    return isInt<12>(finalOff - 0x800);
+  }
+
+  // Return the effective section-relative offset of `sec.relocs()[idx]`.
+  // During address relaxation (`useRelaxDeltas == true`), RISC-V linker
+  // relaxation tracks cumulative deleted bytes in `sec.relaxAux->relocDeltas`
+  // without mutating `relocs[i].offset` until finalizeRelax. Multiple
+  // relocations can share an offset (e.g., an R_RISCV_RELAX paired with a
+  // primary relocation), so walk back to the first relocation at `off` before
+  // reading `relocDeltas[j - 1]`. After finalizeRelax (`useRelaxDeltas ==
+  // false`), `relocs[idx].offset` already reflects the compacted section.
+  static uint64_t getEffectiveRelocOffset(const InputSection &sec, size_t idx,
+                                          bool useRelaxDeltas) {
+    ArrayRef<Relocation> relocs = sec.relocs();
+    uint64_t off = relocs[idx].offset;
+    if (!useRelaxDeltas || !sec.relaxAux || !sec.relaxAux->relocDeltas)
+      return off;
+    size_t j = idx;
+    while (j > 0 && relocs[j - 1].offset == off)
+      --j;
+    return j > 0 ? off - sec.relaxAux->relocDeltas[j - 1] : off;
+  }
+
+  // Check whether `tree` can use primary direct PC-relative folding:
+  //   .dls_got_hi:   nop
+  //   .dls_got_load: auipc rPtr, commonHi
+  //   dep uses:      <op> ..., lo12(targetVA + addend - pcLoad)(rPtr)
+  // Every dependent use of a load must share the same 20-bit signed `hi20`
+  // (rounded with +0x800 for signed 12-bit `lo12` sign extension) relative to
+  // that load's effective PC, and `commonHi` must fit in signed 20 bits (the
+  // signed 32-bit `auipc` + `lo12` PC-relative range).
+  static bool canFoldNonDlsPrimary(Ctx &ctx, const DlsGroupTree &tree,
+                                   uint64_t secAddr, uint64_t targetVA,
+                                   bool useRelaxDeltas) {
+    const unsigned bits = ctx.arg.wordsize * 8;
+    for (const DlsLoadNode &load : tree.loads) {
+      uint64_t pcLoad =
+          secAddr +
+          getEffectiveRelocOffset(*tree.sec, load.loadRelocIdx, useRelaxDeltas);
+      int64_t disp0 =
+          SignExtend64((targetVA + load.deps[0].addend) - pcLoad, bits);
+      int64_t commonHi = SignExtend64(uint64_t(disp0) + 0x800, bits) >> 12;
+      if (!isInt<20>(commonHi))
+        return false;
+      for (const DlsDepUse &dep : load.deps) {
+        int64_t disp = SignExtend64((targetVA + dep.addend) - pcLoad, bits);
+        int64_t hi = SignExtend64(uint64_t(disp) + 0x800, bits) >> 12;
+        if (hi != commonHi)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Check whether `tree` can use the secondary `auipc` + `addi` PC-relative
+  // fallback when dependent addends straddle a `hi20` rounding boundary:
+  //   .dls_got_hi:   auipc rootReg, hi20(targetVA - pcHi)
+  //   .dls_got_load: addi rPtr, rootReg, lo12(targetVA - pcHi)
+  //   dep uses:      <op> ..., addend(rPtr)
+  // Requires `hi20` relative to `pcHi` to fit in signed 20 bits and every
+  // dependent addend to fit directly in signed 12 bits.
+  static bool canFoldNonDlsSecondary(Ctx &ctx, const DlsGroupTree &tree,
+                                     uint64_t secAddr, uint64_t targetVA,
+                                     bool useRelaxDeltas) {
+    const unsigned bits = ctx.arg.wordsize * 8;
+    uint64_t hiOff =
+        getEffectiveRelocOffset(*tree.sec, tree.rootRelocIdx, useRelaxDeltas);
+    int64_t dispHi = SignExtend64(targetVA - (secAddr + hiOff), bits);
+    int64_t hi = SignExtend64(uint64_t(dispHi) + 0x800, bits) >> 12;
+    if (!isInt<20>(hi))
+      return false;
+    for (const DlsLoadNode &load : tree.loads)
+      for (const DlsDepUse &dep : load.deps)
+        if (!isInt<12>(dep.addend))
+          return false;
+    return true;
+  }
+
+  // Verify PC-relative reachability during address relaxation, applying
+  // pending `relocDeltas` so effective `auipc` PCs reflect shrunk code sizes.
+  bool canFoldNonDlsGroup(Ctx &ctx, const DlsGroupTree &tree, uint64_t secAddr,
+                          uint64_t targetVA) const override {
+    return canFoldNonDlsPrimary(ctx, tree, secAddr, targetVA,
+                                /*useRelaxDeltas=*/true) ||
+           canFoldNonDlsSecondary(ctx, tree, secAddr, targetVA,
+                                  /*useRelaxDeltas=*/true);
+  }
+
+  // Patch dependent R_RISCV_DLS_LO12_{I,S} instructions for DlsAnchor and
+  // UnrelaxedGot groups (and for the dependent uses of the secondary non-DLS
+  // fallback). For DlsAnchor, finalizeDlsGotAndSentinel has already redirected
+  // the root `auipc` relocation to `tree.gotSym` (GOT[anchor_k]), so standard
+  // relocateAlloc has already patched the `auipc` and GOT load; we only write
+  // the biased signed 12-bit offset `(delta + addend - 0x800)` (or plain
+  // `addend` when unrelaxed) into each dependent instruction.
+  void applyGotOrAnchorGroup(Ctx &ctx, const DlsGroupTree &tree,
+                             uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    for (const DlsLoadNode &load : tree.loads) {
+      for (const DlsDepUse &dep : load.deps) {
+        uint64_t depOff = relocs[dep.relocIdx].offset;
+        uint8_t *loc = buf + depOff;
+        int64_t sum = 0;
+        if (llvm::AddOverflow(dep.addend, tree.delta, sum)) {
+          Err(ctx) << tree.sec->getLocation(depOff) << ": relocation "
+                   << dep.type << " offset overflow";
+          continue;
+        }
+        int64_t imm =
+            tree.mode == DlsGroupMode::DlsAnchor ? (sum - 0x800) : dep.addend;
+        if (!isInt<12>(imm)) {
+          Err(ctx) << tree.sec->getLocation(depOff) << ": relocation "
+                   << dep.type << " out of range: " << imm;
+          continue;
+        }
+        uint32_t insn = read32le(loc);
+        if (dep.type == R_RISCV_DLS_LO12_I) {
+          // Fold a zero-offset self-`addi r, r, 0` (opcode 0x13, funct3 0b000,
+          // rd == rs1) to canonical `nop` (0x00000013 = `addi x0, x0, 0`) to
+          // remove the redundant register dependency.
+          if (ctx.arg.relax && ctx.arg.zDlsRelax && imm == 0 &&
+              (insn & 0x707fu) == 0x0013u &&
+              ((insn >> 7) & 0x1fu) == ((insn >> 15) & 0x1fu)) {
+            write32le(loc, 0x00000013u); // nop
+            continue;
+          }
+          // Insert signed 12-bit immediate into I-type bits [31:20].
+          write32le(loc, setLO12_I(insn, uint32_t(imm) & 0xfffu));
+        } else {
+          // Split signed 12-bit immediate into S-type bits [31:25] and [11:7].
+          write32le(loc, setLO12_S(insn, uint32_t(imm) & 0xfffu));
+        }
+      }
+    }
+  }
+
+  // Rewrite a NonDlsZeroGot group into direct PC-relative instructions after
+  // finalizeRelax has compacted section offsets (`useRelaxDeltas == false`).
+  void applyNonDlsZeroGotGroup(Ctx &ctx, const DlsGroupTree &tree,
+                               uint64_t secAddr, uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    uint64_t targetVA = tree.target->getVA(ctx, 0);
+    bool usePrimary = canFoldNonDlsPrimary(ctx, tree, secAddr, targetVA,
+                                           /*useRelaxDeltas=*/false);
+    if (!usePrimary && !canFoldNonDlsSecondary(ctx, tree, secAddr, targetVA,
+                                               /*useRelaxDeltas=*/false)) {
+      Err(ctx) << tree.sec->getLocation(relocs[tree.rootRelocIdx].offset)
+               << ": DLS non-DLS PC-relative relaxation out of range for '"
+               << tree.target << "'; link with -z nodls-relax";
+      return;
+    }
+
+    const unsigned bits = ctx.arg.wordsize * 8;
+    uint64_t hiOff = relocs[tree.rootRelocIdx].offset;
+    if (usePrimary) {
+      // Primary direct fold: neutralize the original `auipc` at `.dls_got_hi`
+      // with `nop`, rewrite each GOT load at `.dls_got_load` into
+      // `auipc rPtr, commonHi` (opcode 0x17, rd = rPtr, imm[31:12] = commonHi),
+      // and encode the residual signed 12-bit `lo` into each dependent use.
+      write32le(buf + hiOff, 0x00000013u); // nop
+      for (const DlsLoadNode &load : tree.loads) {
+        uint64_t loadOff = relocs[load.loadRelocIdx].offset;
+        uint64_t pcLoad = secAddr + loadOff;
+        int64_t disp0 =
+            SignExtend64((targetVA + load.deps[0].addend) - pcLoad, bits);
+        int64_t commonHi = SignExtend64(uint64_t(disp0) + 0x800, bits) >> 12;
+        write32le(buf + loadOff,
+                  0x17u | (uint32_t(load.rPtr) << 7) |
+                      (uint32_t(commonHi & 0xfffff) << 12)); // auipc Rt, hi20
+
+        for (const DlsDepUse &dep : load.deps) {
+          uint64_t depOff = relocs[dep.relocIdx].offset;
+          uint8_t *loc = buf + depOff;
+          int64_t disp = SignExtend64((targetVA + dep.addend) - pcLoad, bits);
+          int64_t lo = disp - (uint64_t(commonHi) << 12);
+          uint32_t insn = read32le(loc);
+          if (dep.type == R_RISCV_DLS_LO12_I) {
+            // Fold zero-offset self-`addi r, r, 0` (e.g., an address-escape
+            // materialization whose target is page-aligned) to `nop`.
+            if (lo == 0 && (insn & 0x707fu) == 0x0013u &&
+                ((insn >> 7) & 0x1fu) == ((insn >> 15) & 0x1fu)) {
+              write32le(loc, 0x00000013u); // nop
+              continue;
+            }
+            write32le(loc, setLO12_I(insn, uint32_t(lo) & 0xfffu));
+          } else {
+            write32le(loc, setLO12_S(insn, uint32_t(lo) & 0xfffu));
+          }
+        }
+      }
+    } else {
+      // Secondary fallback: rewrite `.dls_got_hi` to
+      // `auipc rootReg, hi20(target)` (opcode 0x17) and each `.dls_got_load`
+      // to `addi rPtr, rootReg, lo12(target)` (opcode 0x13, funct3 0b000) to
+      // materialize the exact target address in `rPtr`, then patch dependent
+      // instructions with their plain `dep.addend` via applyGotOrAnchorGroup.
+      int64_t dispHi = SignExtend64(targetVA - (secAddr + hiOff), bits);
+      int64_t hi = SignExtend64(uint64_t(dispHi) + 0x800, bits) >> 12;
+      int64_t lo = dispHi - (uint64_t(hi) << 12);
+      write32le(buf + hiOff, 0x17u | (uint32_t(tree.rootReg) << 7) |
+                                 (uint32_t(hi & 0xfffff) << 12));
+      for (const DlsLoadNode &load : tree.loads) {
+        uint64_t loadOff = relocs[load.loadRelocIdx].offset;
+        write32le(buf + loadOff, 0x13u | (uint32_t(load.rPtr) << 7) |
+                                     (uint32_t(tree.rootReg) << 15) |
+                                     (uint32_t(lo & 0xfff) << 20));
+      }
+      applyGotOrAnchorGroup(ctx, tree, buf);
+    }
+  }
+};
+} // end anonymous namespace
+
+const DlsRelaxHooks *RISCV::getDlsRelaxHooks() const {
+  static const RISCVDlsRelaxHooks hooks;
+  return &hooks;
 }
 
 void elf::setRISCVTargetInfo(Ctx &ctx) { ctx.target.reset(new RISCV(ctx)); }

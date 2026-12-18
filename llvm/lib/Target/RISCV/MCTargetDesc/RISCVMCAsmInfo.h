@@ -43,6 +43,7 @@ enum {
   // Refer to them using Specifier constants.
   S_QC_ABS20,
   S_QC_ACCESS,
+  S_DLS_LO,
 };
 
 Specifier parseSpecifierName(StringRef name);

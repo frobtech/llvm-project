@@ -872,6 +872,14 @@ uint64_t RISCVMCCodeEmitter::getImmOpValue(const MCInst &MI, unsigned OpNo,
         llvm_unreachable("VK_TPREL_LO used with unexpected instruction format");
       RelaxCandidate = true;
       break;
+    case RISCV::S_DLS_LO:
+      if (MIFrm == RISCVII::InstFormatI)
+        FixupKind = ELF::R_RISCV_DLS_LO12_I;
+      else if (MIFrm == RISCVII::InstFormatS)
+        FixupKind = ELF::R_RISCV_DLS_LO12_S;
+      else
+        llvm_unreachable("S_DLS_LO used with unexpected instruction format");
+      break;
     case RISCV::S_CALL_PLT:
       if (Ctx.getTargetTriple().isOSBinFormatMachO()) {
         FixupKind = RISCV::fixup_riscv_jal;

@@ -287,6 +287,9 @@ void RISCVCodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
   // basic block alignment. It must be done before Branch Relaxation to
   // prevent the adjusted offset exceeding the branch range.
   addMachineFunctionPass(RISCVIndirectBranchTrackingPass(), PMW);
+  if (TM.getTargetTriple().isOSBinFormatELF() &&
+      TM.getRelocationModel() == Reloc::PIC_)
+    addMachineFunctionPass(RISCVDlsGotRelaxationPass(), PMW);
   addMachineFunctionPass(BranchRelaxationPass(), PMW);
   addMachineFunctionPass(RISCVMakeCompressiblePass(), PMW);
 }

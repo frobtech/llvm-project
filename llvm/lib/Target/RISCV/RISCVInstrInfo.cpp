@@ -22,6 +22,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineCombinerPattern.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -33,6 +34,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCDwarf.h"
 #include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -3897,6 +3899,7 @@ RISCVInstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
       {MO_TLSDESC_ADD_LO, "riscv-tlsdesc-add-lo"},
       {MO_TLSDESC_CALL, "riscv-tlsdesc-call"},
       {MO_QC_ACCESS, "riscv-qc-access"},
+      {MO_DLS_LO, "riscv-dls-lo"},
   };
   return ArrayRef(TargetFlags);
 }
@@ -4147,8 +4150,14 @@ outliner::InstrType RISCVInstrInfo::getOutliningTypeImpl(
       (MI.isReturn() || isMIModifiesReg(MI, TRI, RISCV::X5)))
     return outliner::InstrType::Illegal;
 
+  if (const MCSymbol *Sym = MI.getPreInstrSymbol();
+      Sym && Sym->getName().starts_with(ELF::DlsGotMarkerPrefix))
+    return outliner::InstrType::Illegal;
+
   // Make sure the operands don't reference something unsafe.
   for (const auto &MO : MI.operands()) {
+    if (MO.getTargetFlags() == RISCVII::MO_DLS_LO)
+      return outliner::InstrType::Illegal;
 
     // pcrel-hi and pcrel-lo can't put in separate sections, filter that out
     // if any possible.

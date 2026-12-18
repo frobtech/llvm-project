@@ -35,6 +35,7 @@ FUNCTION_PASS("riscv-zacas-abi-fix", RISCVZacasABIFixPass(this))
 #endif
 MACHINE_FUNCTION_PASS("riscv-asm-printer", RISCVAsmPrinterPass())
 MACHINE_FUNCTION_PASS("riscv-dead-defs", RISCVDeadRegisterDefinitionsPass())
+MACHINE_FUNCTION_PASS("riscv-dls-got-relaxation", RISCVDlsGotRelaxationPass())
 MACHINE_FUNCTION_PASS("riscv-expand-pseudo-atomics",
                       RISCVExpandPseudoAtomicsPass())
 MACHINE_FUNCTION_PASS("riscv-expand-pseudo-post-ra",

@@ -1155,6 +1155,9 @@ static MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym,
   case RISCVII::MO_QC_ACCESS:
     Kind = RISCV::S_QC_ACCESS;
     break;
+  case RISCVII::MO_DLS_LO:
+    Kind = RISCV::S_DLS_LO;
+    break;
   }
 
   const MCExpr *ME = MCSymbolRefExpr::create(Sym, Ctx);

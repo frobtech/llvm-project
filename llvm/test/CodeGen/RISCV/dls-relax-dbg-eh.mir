@@ -1,0 +1,153 @@
+# RUN: llc -mtriple=riscv64-unknown-linux-gnu -relocation-model=pic -run-pass=riscv-dls-got-relaxation -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=riscv64-unknown-linux-gnu -relocation-model=pic -basic-block-sections=all -run-pass=riscv-dls-got-relaxation -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=BBSEC
+
+--- |
+  @g_eh = hidden global i64 0, align 8
+  @g_dbg = hidden global i32 0, align 4
+  @g_esc = hidden global i32 0, align 4
+  @g_bbs = hidden global i32 0, align 4
+
+  declare void @may_throw()
+
+  define i64 @ehpad_escape() { ret i64 0 }
+  define i32 @dead_succ_dbg(i32 %x) !dbg !6 { ret i32 %x }
+  define ptr @escape_instr_num_transfer() !dbg !9 { ret ptr @g_esc }
+  define i32 @cross_bb_bbsections() { ret i32 0 }
+
+  !llvm.module.flags = !{!0, !1, !2}
+  !llvm.dbg.cu = !{!3}
+  !0 = !{i32 8, !"PIC Level", i32 2}
+  !1 = !{i32 1, !"dls", i32 1}
+  !2 = !{i32 2, !"Debug Info Version", i32 3}
+  !3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4, emissionKind: FullDebug)
+  !4 = !DIFile(filename: "test.c", directory: "/")
+  !5 = !DISubroutineType(types: !{null})
+  !6 = distinct !DISubprogram(name: "dead_succ_dbg", scope: !4, file: !4, type: !5, spFlags: DISPFlagDefinition, unit: !3)
+  !7 = !DILocalVariable(name: "p", scope: !6, file: !4)
+  !8 = !DILocation(line: 1, scope: !6)
+  !9 = distinct !DISubprogram(name: "escape_instr_num_transfer", scope: !4, file: !4, type: !5, spFlags: DISPFlagDefinition, unit: !3)
+  !10 = !DILocalVariable(name: "q", scope: !9, file: !4)
+  !11 = !DILocation(line: 2, scope: !9)
+...
+---
+name: ehpad_escape
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+
+    ; Callee-saved $x8 is live-in to the landing-pad successor across the
+    ; throwing call, even though $x8 is overwritten later in bb.0. The GOT load
+    ; must materialize the exact address with a self-ADDI before the call.
+    ; CHECK-LABEL: name: ehpad_escape
+    ; CHECK:      $x8 = AUIPC target-flags(riscv-got-hi) @g_eh, pre-instr-symbol <mcsymbol .Ldls_got_hi[[H0:[0-9_]+]]>
+    ; CHECK-NEXT: $x8 = LD killed $x8, target-flags(riscv-pcrel-lo) <mcsymbol .Ldls_got_hi[[H0]]>, pre-instr-symbol <mcsymbol .Ldls_got_load[[L0:[0-9_]+]]>
+    ; CHECK-NEXT: $x8 = ADDI killed $x8, target-flags(riscv-dls-lo) <mcsymbol .Ldls_got_load[[L0]]>
+    ; CHECK-NEXT: PseudoCALL target-flags(riscv-call) @may_throw
+    ; CHECK-NEXT: $x8 = LD $x8, 0
+    $x8 = AUIPC target-flags(riscv-got-hi) @g_eh, pre-instr-symbol <mcsymbol .Lpcrel_hi0>
+    $x8 = LD killed $x8, target-flags(riscv-pcrel-lo) <mcsymbol .Lpcrel_hi0>
+    PseudoCALL target-flags(riscv-call) @may_throw, csr_ilp32_lp64, implicit-def dead $x1
+    $x8 = LD $x8, 0
+    $x10 = ADDI $x8, 0
+    PseudoBR %bb.2
+
+  bb.1 (landing-pad):
+    liveins: $x8
+    $x10 = LW killed $x8, 0
+    PseudoRET implicit $x10
+
+  bb.2:
+    liveins: $x10
+    PseudoRET implicit $x10
+...
+---
+name: dead_succ_dbg
+tracksRegLiveness: true
+debugInstrRef: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $x12
+
+    ; $x10 is dead in real code in bb.1, so bb.1's DBG_VALUE, DBG_VALUE_LIST,
+    ; and DBG_PHI are only reachable along a dead-register edge. Both debug
+    ; values must be invalidated (preserving DW_OP_LLVM_entry_value), the
+    ; DBG_PHI must be erased, and both AUIPC and folded LD must drop their
+    ; debug-instr-number.
+    ; CHECK-LABEL: name: dead_succ_dbg
+    ; CHECK:      $x10 = AUIPC target-flags(riscv-got-hi) @g_dbg, pre-instr-symbol <mcsymbol .Ldls_got_hi[[H1:[0-9_]+]]>{{$}}
+    ; CHECK-NEXT: $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Ldls_got_hi[[H1]]>, pre-instr-symbol <mcsymbol .Ldls_got_load[[L1:[0-9_]+]]>{{$}}
+    ; CHECK-NEXT: $x11 = LW $x10, target-flags(riscv-dls-lo) <mcsymbol .Ldls_got_load[[L1]]>
+    ; CHECK:      bb.1:
+    ; CHECK:      DBG_VALUE $noreg, $noreg, !{{[0-9]+}}, !DIExpression(), debug-location !DILocation(line: 1, scope: !{{[0-9]+}})
+    ; CHECK-NEXT: DBG_VALUE $x10, $noreg, !{{[0-9]+}}, !DIExpression(DW_OP_LLVM_entry_value, 1), debug-location !DILocation(line: 1, scope: !{{[0-9]+}})
+    ; CHECK-NEXT: DBG_VALUE_LIST !{{[0-9]+}}, !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 1, DW_OP_plus, DW_OP_stack_value), $noreg, $noreg, debug-location !DILocation(line: 1, scope: !{{[0-9]+}})
+    ; CHECK-NOT:  DBG_PHI
+    ; CHECK-NEXT: DBG_INSTR_REF !{{[0-9]+}}, !DIExpression(DW_OP_LLVM_arg, 0), dbg-instr-ref(2, 0), debug-location !DILocation(line: 1, scope: !{{[0-9]+}})
+    $x10 = AUIPC target-flags(riscv-got-hi) @g_dbg, pre-instr-symbol <mcsymbol .Lpcrel_hi1>, debug-instr-number 1
+    $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Lpcrel_hi1>, debug-instr-number 2
+    $x11 = LW $x10, 0
+    PseudoBR %bb.1
+
+  bb.1:
+    liveins: $x11, $x12
+    DBG_VALUE $x10, $noreg, !7, !DIExpression(), debug-location !8
+    DBG_VALUE $x10, $noreg, !7, !DIExpression(DW_OP_LLVM_entry_value, 1), debug-location !8
+    DBG_VALUE_LIST !7, !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 1, DW_OP_plus, DW_OP_stack_value), $x10, $x12, debug-location !8
+    DBG_PHI $x10, 3
+    DBG_INSTR_REF !7, !DIExpression(DW_OP_LLVM_arg, 0), dbg-instr-ref(2, 0), debug-location !8
+    $x10 = ADDI killed $x11, 1
+    PseudoRET implicit $x10
+...
+---
+name: escape_instr_num_transfer
+tracksRegLiveness: true
+debugInstrRef: true
+body: |
+  bb.0:
+    ; When a GOT load materializes a self-ADDI, transfer its debug-instr-number
+    ; to the inserted ADDI so DBG_INSTR_REF continues to track the true address.
+    ; CHECK-LABEL: name: escape_instr_num_transfer
+    ; CHECK:      $x10 = AUIPC target-flags(riscv-got-hi) @g_esc, pre-instr-symbol <mcsymbol .Ldls_got_hi[[H2:[0-9_]+]]>{{$}}
+    ; CHECK-NEXT: $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Ldls_got_hi[[H2]]>, pre-instr-symbol <mcsymbol .Ldls_got_load[[L2:[0-9_]+]]>{{$}}
+    ; CHECK-NEXT: $x10 = ADDI killed $x10, target-flags(riscv-dls-lo) <mcsymbol .Ldls_got_load[[L2]]>, debug-instr-number 2{{$}}
+    ; CHECK-NEXT: DBG_INSTR_REF !{{[0-9]+}}, !DIExpression(DW_OP_LLVM_arg, 0), dbg-instr-ref(2, 0), debug-location !DILocation(line: 2, scope: !{{[0-9]+}})
+    $x10 = AUIPC target-flags(riscv-got-hi) @g_esc, pre-instr-symbol <mcsymbol .Lpcrel_hi2>, debug-instr-number 1
+    $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Lpcrel_hi2>, debug-instr-number 2
+    DBG_INSTR_REF !10, !DIExpression(DW_OP_LLVM_arg, 0), dbg-instr-ref(2, 0), debug-location !11
+    PseudoRET implicit $x10
+...
+---
+name: cross_bb_bbsections
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+
+    ; Without basic-block sections, %dls_lo folds across bb.0 -> bb.1.
+    ; With -basic-block-sections=all, markers stay within bb.0 via self-ADDI
+    ; so bb.0 and bb.1 can be split into distinct ELF sections safely.
+    ; CHECK-LABEL: name: cross_bb_bbsections
+    ; CHECK:      $x10 = AUIPC target-flags(riscv-got-hi) @g_bbs, pre-instr-symbol <mcsymbol .Ldls_got_hi[[H3:[0-9_]+]]>
+    ; CHECK-NEXT: $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Ldls_got_hi[[H3]]>, pre-instr-symbol <mcsymbol .Ldls_got_load[[L3:[0-9_]+]]>
+    ; CHECK-NEXT: PseudoBR %bb.1
+    ; CHECK:      bb.1:
+    ; CHECK:      $x10 = LW killed $x10, target-flags(riscv-dls-lo) <mcsymbol .Ldls_got_load[[L3]]>
+    ;
+    ; BBSEC-LABEL: name: cross_bb_bbsections
+    ; BBSEC:      $x10 = AUIPC target-flags(riscv-got-hi) @g_bbs, pre-instr-symbol <mcsymbol .Ldls_got_hi[[HB:[0-9_]+]]>
+    ; BBSEC-NEXT: $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Ldls_got_hi[[HB]]>, pre-instr-symbol <mcsymbol .Ldls_got_load[[LB:[0-9_]+]]>
+    ; BBSEC-NEXT: $x10 = ADDI killed $x10, target-flags(riscv-dls-lo) <mcsymbol .Ldls_got_load[[LB]]>
+    ; BBSEC-NEXT: PseudoBR %bb.1
+    ; BBSEC:      bb.1:
+    ; BBSEC:      $x10 = LW killed $x10, 0
+    $x10 = AUIPC target-flags(riscv-got-hi) @g_bbs, pre-instr-symbol <mcsymbol .Lpcrel_hi3>
+    $x10 = LD killed $x10, target-flags(riscv-pcrel-lo) <mcsymbol .Lpcrel_hi3>
+    PseudoBR %bb.1
+
+  bb.1:
+    liveins: $x10
+    $x10 = LW killed $x10, 0
+    PseudoRET implicit $x10
+...

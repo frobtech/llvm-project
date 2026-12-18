@@ -81,6 +81,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVPreAllocZilsdOptLegacyPass(*PR);
   initializeRISCVExpandPseudoAtomicsLegacyPass(*PR);
   initializeRISCVRedundantCopyEliminationLegacyPass(*PR);
+  initializeRISCVDlsGotRelaxationLegacyPass(*PR);
   initializeRISCVAsmPrinterPass(*PR);
   initializeRISCVPromoteConstantLegacyPass(*PR);
 }
@@ -520,6 +521,9 @@ void RISCVPassConfig::addPreEmitPass() {
   // basic block alignment. It must be done before Branch Relaxation to
   // prevent the adjusted offset exceeding the branch range.
   addPass(createRISCVIndirectBranchTrackingLegacyPass());
+  if (TM->getTargetTriple().isOSBinFormatELF() &&
+      TM->getRelocationModel() == Reloc::PIC_)
+    addPass(createRISCVDlsGotRelaxationLegacyPass());
   addPass(&BranchRelaxationPassID);
   addPass(createRISCVMakeCompressibleLegacyPass());
 }

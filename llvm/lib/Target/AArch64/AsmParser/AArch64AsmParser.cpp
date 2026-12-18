@@ -863,6 +863,7 @@ public:
     if (DarwinSpec == AArch64::S_MACHO_PAGEOFF ||
         llvm::is_contained(
             {AArch64::S_LO12, AArch64::S_GOT_LO12, AArch64::S_GOT_AUTH_LO12,
+             AArch64::S_DLS_LO12, AArch64::S_DLS_GOT_LO12,
              AArch64::S_DTPREL_LO12, AArch64::S_DTPREL_LO12_NC,
              AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,
              AArch64::S_GOTTPREL_LO12_NC, AArch64::S_TLSDESC_LO12,
@@ -990,11 +991,12 @@ public:
              (DarwinSpec == AArch64::S_MACHO_GOTPAGEOFF && Addend == 0) ||
              llvm::is_contained(
                  {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12,
-                  AArch64::S_DTPREL_HI12, AArch64::S_DTPREL_LO12,
-                  AArch64::S_DTPREL_LO12_NC, AArch64::S_TPREL_HI12,
-                  AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,
-                  AArch64::S_TLSDESC_LO12, AArch64::S_TLSDESC_AUTH_LO12,
-                  AArch64::S_SECREL_HI12, AArch64::S_SECREL_LO12},
+                  AArch64::S_DLS_LO12, AArch64::S_DTPREL_HI12,
+                  AArch64::S_DTPREL_LO12, AArch64::S_DTPREL_LO12_NC,
+                  AArch64::S_TPREL_HI12, AArch64::S_TPREL_LO12,
+                  AArch64::S_TPREL_LO12_NC, AArch64::S_TLSDESC_LO12,
+                  AArch64::S_TLSDESC_AUTH_LO12, AArch64::S_SECREL_HI12,
+                  AArch64::S_SECREL_LO12},
                  ELFSpec);
     }
 
@@ -4469,6 +4471,8 @@ bool AArch64AsmParser::parseSymbolicImmVal(const MCExpr *&ImmVal) {
                   .Case("got_lo12", AArch64::S_GOT_LO12)
                   .Case("got_auth", AArch64::S_GOT_AUTH_PAGE)
                   .Case("got_auth_lo12", AArch64::S_GOT_AUTH_LO12)
+                  .Case("dls_lo12", AArch64::S_DLS_LO12)
+                  .Case("dls_got_lo12", AArch64::S_DLS_GOT_LO12)
                   .Case("gottprel", AArch64::S_GOTTPREL_PAGE)
                   .Case("gottprel_lo12", AArch64::S_GOTTPREL_LO12_NC)
                   .Case("gottprel_g1", AArch64::S_GOTTPREL_G1)
@@ -5917,7 +5921,7 @@ bool AArch64AsmParser::validateInstruction(MCInst &Inst, SMLoc &IDLoc,
 
         // Only allow these with ADDXri/ADDWri
         if (llvm::is_contained(
-                {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12,
+                {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12, AArch64::S_DLS_LO12,
                  AArch64::S_DTPREL_HI12, AArch64::S_DTPREL_LO12,
                  AArch64::S_DTPREL_LO12_NC, AArch64::S_TPREL_HI12,
                  AArch64::S_TPREL_LO12, AArch64::S_TPREL_LO12_NC,

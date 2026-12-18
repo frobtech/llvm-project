@@ -1,0 +1,135 @@
+# RUN: yaml2obj %s --docnum=1 -o %t
+# RUN: llvm-objcopy %t %t2
+# RUN: llvm-readobj --symbols --sections --program-headers %t2 | FileCheck %s
+# RUN: llvm-strip --strip-debug %t -o %t3
+# RUN: llvm-readobj --symbols %t3 | FileCheck %s --check-prefix=SYM
+
+## Test --set-section-flags setting and clearing 'dls'.
+# RUN: llvm-objcopy --set-section-flags .plain=alloc,dls --set-section-flags .dlsdata=alloc %t %t4
+# RUN: llvm-readobj --sections %t4 | FileCheck %s --check-prefix=SETFLAGS
+
+## Test .dlsbss-only PT_DLS (p_vaddr == 0, p_filesz == 0, p_memsz > 0).
+# RUN: yaml2obj %s --docnum=2 -o %t.bssonly
+# RUN: llvm-objcopy %t.bssonly %t.bssonly2
+# RUN: llvm-readelf -l %t.bssonly2 | FileCheck %s --check-prefix=BSSONLY
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .dlsdata
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1000
+    AddressAlign: 8
+    Size:         8
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1008
+    AddressAlign: 8
+    Size:         16
+  - Name:         .plain
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC ]
+    Address:      0x2000
+    AddressAlign: 8
+    Size:         8
+Symbols:
+  - Name:    dls_sym
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x8
+    Size:    8
+    Binding: STB_GLOBAL
+ProgramHeaders:
+  - Type:     PT_LOAD
+    Flags:    [ PF_R ]
+    VAddr:    0x1000
+    FirstSec: .dlsdata
+    LastSec:  .dlsdata
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    VAddr:    0x1000
+    FirstSec: .dlsdata
+    LastSec:  .dlsbss
+
+# CHECK:      Name: .dlsdata
+# CHECK-NEXT: Type: SHT_PROGBITS
+# CHECK-NEXT: Flags [ (0x4003)
+# CHECK-NEXT:   SHF_ALLOC (0x2)
+# CHECK-NEXT:   SHF_DLS (0x4000)
+# CHECK-NEXT:   SHF_WRITE (0x1)
+# CHECK-NEXT: ]
+
+# CHECK:      Name: .dlsbss
+# CHECK-NEXT: Type: SHT_NOBITS
+# CHECK-NEXT: Flags [ (0x4003)
+# CHECK-NEXT:   SHF_ALLOC (0x2)
+# CHECK-NEXT:   SHF_DLS (0x4000)
+# CHECK-NEXT:   SHF_WRITE (0x1)
+# CHECK-NEXT: ]
+
+# CHECK:      Type: PT_DLS (0x8)
+
+# CHECK:      Name: dls_sym
+# CHECK-NEXT: Value: 0x8
+# CHECK-NEXT: Size: 8
+# CHECK-NEXT: Binding: Global (0x1)
+# CHECK-NEXT: Type: Object (0x1)
+# CHECK-NEXT: Other: 0
+# CHECK-NEXT: Section: DLS (0xFFF3)
+
+# SYM:      Name: dls_sym
+# SYM-NEXT: Value: 0x8
+# SYM-NEXT: Size: 8
+# SYM-NEXT: Binding: Global (0x1)
+# SYM-NEXT: Type: Object (0x1)
+# SYM-NEXT: Other: 0
+# SYM-NEXT: Section: DLS (0xFFF3)
+
+# SETFLAGS:      Name: .dlsdata
+# SETFLAGS-NEXT: Type: SHT_PROGBITS
+# SETFLAGS-NEXT: Flags [ (0x3)
+# SETFLAGS-NEXT:   SHF_ALLOC (0x2)
+# SETFLAGS-NEXT:   SHF_WRITE (0x1)
+# SETFLAGS-NEXT: ]
+# SETFLAGS:      Name: .plain
+# SETFLAGS-NEXT: Type: SHT_PROGBITS
+# SETFLAGS-NEXT: Flags [ (0x4003)
+# SETFLAGS-NEXT:   SHF_ALLOC (0x2)
+# SETFLAGS-NEXT:   SHF_DLS (0x4000)
+# SETFLAGS-NEXT:   SHF_WRITE (0x1)
+# SETFLAGS-NEXT: ]
+
+# BSSONLY: DLS 0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000010 R   0x8
+# BSSONLY: Section to Segment mapping:
+# BSSONLY:  00     .dlsbss {{$}}
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x2000
+    AddressAlign: 8
+    Size:         16
+ProgramHeaders:
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    Offset:   0x0
+    VAddr:    0x0
+    PAddr:    0x0
+    FileSize: 0x0
+    MemSize:  0x10
+    Align:    0x8
+    FirstSec: .dlsbss
+    LastSec:  .dlsbss

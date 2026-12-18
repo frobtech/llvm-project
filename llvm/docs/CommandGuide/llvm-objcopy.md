@@ -185,9 +185,9 @@ specified `<flag>` values. Can be specified multiple times to update multiple
 sections.
 
 Supported flag names are `alloc`, `load`, `noload`, `readonly`, `exclude`,
-`debug`, `code`, `data`, `rom`, `share`, `contents`, `merge`, `strings`, and
-`large`. Not all flags are meaningful for all object file formats or target
-architectures.
+`debug`, `code`, `data`, `rom`, `share`, `contents`, `merge`, `strings`,
+`large`, and `dls`. Not all flags are meaningful for all object file formats or
+target architectures.
 
 For ELF objects, the flags have the following effects:
 
@@ -203,6 +203,7 @@ For ELF objects, the flags have the following effects:
   section.
 - `large` = add the `SHF_X86_64_LARGE` on x86_64; rejected if the target
   architecture is not x86_64.
+- `dls` = add the `SHF_DLS` flag.
 
 For COFF objects, the flags have the following effects:
 

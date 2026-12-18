@@ -146,6 +146,7 @@ static SectionFlag parseSectionRenameFlag(StringRef SectionName) {
       .CaseLower("share", SectionFlag::SecShare)
       .CaseLower("exclude", SectionFlag::SecExclude)
       .CaseLower("large", SectionFlag::SecLarge)
+      .CaseLower("dls", SectionFlag::SecDls)
       .Default(SectionFlag::SecNone);
 }
 

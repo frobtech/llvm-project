@@ -26,6 +26,24 @@
 
 .arch armv9-a+sme2
 
+// Load the CPU features word into x\regnum.
+.macro LOAD_CPU_FEATS regnum
+#if defined(__DLS__)
+  // The variable is in ELF Dynamically Linked Storage, at a location not
+  // fixed relative to this code, so it must be found through the GOT.
+  adrp x\regnum, :got:SYMBOL_NAME(__aarch64_cpu_features)
+#if defined(__ILP32__)
+  ldr w\regnum, [x\regnum, :got_lo12:SYMBOL_NAME(__aarch64_cpu_features)]
+#else
+  ldr x\regnum, [x\regnum, :got_lo12:SYMBOL_NAME(__aarch64_cpu_features)]
+#endif
+  ldr x\regnum, [x\regnum]
+#else
+  adrp x\regnum, CPU_FEATS_SYMBOL
+  ldr x\regnum, [x\regnum, CPU_FEATS_SYMBOL_OFFSET]
+#endif
+.endm
+
 // Utility function which calls a system's abort() routine. Because the function
 // is streaming-compatible it should disable streaming-SVE mode before calling
 // abort(). Note that there is no need to preserve any state before the call,
@@ -64,8 +82,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_sme_state)
   mov x0, xzr
   mov x1, xzr
 
-  adrp x16, CPU_FEATS_SYMBOL
-  ldr x16, [x16, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 16
   tbz x16, #FEAT_SME_BIT, 1f
 0:
   orr x0, x0, #0xC000000000000000
@@ -118,8 +135,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_tpidr2_save)
   BTI_C
   // If the current thread does not have access to TPIDR2_EL0, the subroutine
   // does nothing.
-  adrp x14, CPU_FEATS_SYMBOL
-  ldr x14, [x14, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 14
   tbz x14, #FEAT_SME_BIT, 1f
 
   // If TPIDR2_EL0 is null, the subroutine does nothing.
@@ -160,8 +176,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_za_disable)
   BTI_C
   // If the current thread does not have access to SME, the subroutine does
   // nothing.
-  adrp x14, CPU_FEATS_SYMBOL
-  ldr x14, [x14, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 14
   tbz x14, #FEAT_SME_BIT, 0f
 
   // If TPIDR2_EL0 is zero then nothing needs doing because
@@ -201,8 +216,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_get_current_vg)
   .variant_pcs __arm_get_current_vg
   BTI_C
 
-  adrp    x17, CPU_FEATS_SYMBOL
-  ldr     x17, [x17, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 17
   tbnz    w17, #FEAT_SVE_BIT, 1f
   tbz     x17, #FEAT_SME_BIT, 2f
 0:
@@ -241,8 +255,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_sme_state_size)
   BTI_C
 
   // Test if SME is available and ZA state is 'active'.
-  adrp    x17, CPU_FEATS_SYMBOL
-  ldr     x17, [x17, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 17
   tbz     x17, #FEAT_SME_BIT, 0f
   mrs     x16, SVCR
   tbz     x16, #1, 0f
@@ -278,8 +291,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_sme_save)
   stp     xzr, xzr, [x0]
 
   // If SME is not available, PSTATE.ZA = 0 or TPIDR2_EL0 != 0, return.
-  adrp    x17, CPU_FEATS_SYMBOL
-  ldr     x17, [x17, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 17
   tbz     x17, #FEAT_SME_BIT, 2f
   mrs     x16, SVCR
   tbz     x16, #1, 2f
@@ -335,8 +347,7 @@ DEFINE_COMPILERRT_FUNCTION(__arm_sme_restore)
   cbz     x16, 2f
 
   // If SME is not available, abort.
-  adrp    x17, CPU_FEATS_SYMBOL
-  ldr     x17, [x17, CPU_FEATS_SYMBOL_OFFSET]
+  LOAD_CPU_FEATS 17
   tbz     x17, #FEAT_SME_BIT, 3f
 
   // If TPIDR2_EL0 != nullptr, no lazy-save was committed, try to reload zt0.

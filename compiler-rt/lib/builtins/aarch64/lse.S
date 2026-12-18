@@ -131,7 +131,17 @@ HIDDEN(___aarch64_have_lse_atomics)
 
 // Macro for branch to label if no LSE available
 .macro JUMP_IF_NOT_LSE label
-#if !defined(__APPLE__)
+#if defined(__DLS__)
+        // The flag is in ELF Dynamically Linked Storage, at a location not
+        // fixed relative to this code, so it must be found through the GOT.
+        adrp    x(tmp0), :got:__aarch64_have_lse_atomics
+#if defined(__ILP32__)
+        ldr     w(tmp0), [x(tmp0), :got_lo12:__aarch64_have_lse_atomics]
+#else
+        ldr     x(tmp0), [x(tmp0), :got_lo12:__aarch64_have_lse_atomics]
+#endif
+        ldrb    w(tmp0), [x(tmp0)]
+#elif !defined(__APPLE__)
         adrp    x(tmp0), __aarch64_have_lse_atomics
         ldrb    w(tmp0), [x(tmp0), :lo12:__aarch64_have_lse_atomics]
 #else

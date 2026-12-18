@@ -5124,6 +5124,13 @@ def LoaderUninitialized : Attr {
   let SimpleHandler = 1;
 }
 
+def NoDls : InheritableAttr {
+  let Spellings = [Clang<"no_dls">];
+  let Subjects = SubjectList<[NonTLSGlobalVar]>;
+  let Documentation = [NoDlsDocs];
+  let SimpleHandler = 1;
+}
+
 def ObjCExternallyRetained : InheritableAttr {
   let LangOpts = [ObjCAutoRefCount];
   let Spellings = [Clang<"objc_externally_retained">];

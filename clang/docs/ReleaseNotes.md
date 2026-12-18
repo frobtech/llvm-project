@@ -587,6 +587,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 ### Attribute Changes in Clang
 
+- Added the `__attribute__((no_dls))` variable attribute (also spelled
+  `[[clang::no_dls]]`) to keep non-TLS global and static variable definitions
+  out of `SHF_DLS` sections, and to declare that an `extern` variable is not
+  defined in an `SHF_DLS` section.
+
 - Clang now supports `[[gnu::structural_type]]`
   (and `__attribute__((structural_type))`), which exempt a class from the C++20
   requirement that every base and non-static data member of a structural type

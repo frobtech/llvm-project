@@ -145,6 +145,13 @@ static bool analyzeLookupTable(LookupTableInfo &Info,
     if (GlobalVarOp->isWeakForLinker() || !GlobalVarOp->isImplicitDSOLocal())
       return false;
 
+    // With ELF Dynamically Linked Storage, a declaration may be defined in
+    // DLS, which is not at a fixed offset from the table. A constant that is
+    // defined here is never in DLS.
+    if (M->getDls() && GlobalVarOp->isDeclarationForLinker() &&
+        !GlobalVarOp->hasAttribute("no-dls"))
+      return false;
+
     // On AArch64 small code model, the text-to-data span can be up to 4GB,
     // which exceeds 32-bit signed relative offsets. Avoid converting if the
     // target operand requires dynamic relocations (placing it in .data.rel.ro

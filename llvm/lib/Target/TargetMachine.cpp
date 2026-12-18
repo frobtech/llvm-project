@@ -105,6 +105,37 @@ TargetMachine::createMCStreamer(raw_pwrite_stream &Out,
   return nullptr;
 }
 
+static bool isLinkerReservedNonDlsSymbol(StringRef Name) {
+  return Name == "__dso_handle" || Name == "__ehdr_start" ||
+         Name == "_DYNAMIC" || Name == "_GLOBAL_OFFSET_TABLE_" ||
+         Name.starts_with("__start_") || Name.starts_with("__stop_");
+}
+
+static bool hasCustomNonDlsSection(const GlobalVariable &GVar) {
+  return GVar.hasSection() || GVar.hasAttribute("bss-section") ||
+         GVar.hasAttribute("data-section") ||
+         GVar.hasAttribute("relro-section");
+}
+
+static bool mayUseDls(const TargetMachine &TM, const GlobalValue *GV) {
+  if (!GV)
+    return false;
+  if (!TM.getTargetTriple().isOSBinFormatELF())
+    return false;
+  if (TM.getRelocationModel() != Reloc::PIC_)
+    return false;
+  const Module *M = GV->getParent();
+  if (!M || !M->getDls())
+    return false;
+  const auto *GVar = dyn_cast_or_null<GlobalVariable>(GV->getAliaseeObject());
+  if (!GVar || (!GVar->isDeclarationForLinker() && GVar->isConstant()) ||
+      GVar->isThreadLocal() || hasCustomNonDlsSection(*GVar) ||
+      GVar->hasAppendingLinkage() || GVar->hasAttribute("no-dls") ||
+      isLinkerReservedNonDlsSymbol(GVar->getName()))
+    return false;
+  return true;
+}
+
 bool TargetMachine::isLargeDataSize(uint64_t Size) const {
   if (getTargetTriple().getArch() != Triple::x86_64)
     return false;
@@ -151,7 +182,7 @@ bool TargetMachine::isLargeGlobalValue(const GlobalValue *GVal) const {
     return getCodeModel() == CodeModel::Large;
   }
 
-  if (GV->isThreadLocal())
+  if (GV->isThreadLocal() || mayUseDls(*this, GV))
     return false;
 
   // For x86-64, we treat an explicit GlobalVariable small code model to mean
@@ -253,6 +284,14 @@ static TLSModel::Model getSelectedTLSModel(const GlobalValue *GV) {
   llvm_unreachable("invalid TLS model");
 }
 
+bool TargetMachine::shouldUseDls(const GlobalValue *GV) const {
+  if (!mayUseDls(*this, GV))
+    return false;
+  const auto *GVar = cast<GlobalVariable>(GV->getAliaseeObject());
+  return !GVar->isDeclarationForLinker() && !GVar->hasCommonLinkage() &&
+         !GVar->hasAttribute("no-dls-placement") && !GVar->isTagged();
+}
+
 bool TargetMachine::shouldAssumeDSOLocal(const GlobalValue *GV) const {
   const Triple &TT = getTargetTriple();
   Reloc::Model RM = getRelocationModel();
@@ -266,6 +305,14 @@ bool TargetMachine::shouldAssumeDSOLocal(const GlobalValue *GV) const {
   // As a result we still have some logic in here to improve the quality of the
   // generated code.
   if (!GV)
+    return false;
+
+  // Dynamically Linked Storage (DLS) globals (and declarations such as hidden
+  // externs, tentative common symbols, or ThinLTO available_externally imports
+  // that may resolve to SHF_DLS definitions in another TU) live at a
+  // runtime-allocated arena bias independent of the module's code segment and
+  // must always be addressed via GOT relocations.
+  if (mayUseDls(*this, GV))
     return false;
 
   // If the IR producer requested that this GV be treated as dso local, obey.

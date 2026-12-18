@@ -963,7 +963,46 @@ With
 omit the unpacked fail-fast
 .Dv R_*_DLS_RELATIVE
 sentinel relocation when all DLS dynamic relocations fit in
-.Dv DT_DLS_RELR .
+.Dv DT_DLS_RELR
+or when no DLS-relative relocations are emitted.
+.Pp
+.It Cm dls-relax
+Enable DLS GOT-slot anchor sharing under
+.Cm dls
+and direct PC-relative GOT-load folding for non-DLS local symbols or under
+.Cm nodls
+(default when
+.Fl -relax
+is enabled).
+On AArch64,
+.Fl -fix-cortex-a53-843419
+disables primary direct-page folding while preserving secondary
+.Li ADRP Ns + Ns Li ADD
+folding.
+In hand-written assembly using ordinary local
+.Pq Li .L
+marker labels, every reaching use of the page or pointer register must carry the
+corresponding DLS relocation and the register must be dead afterwards;
+otherwise folding under
+.Cm dls
+or
+.Cm nodls
+is invalid.
+Local
+.Dv STT_NOTYPE
+.Li .L
+markers consumed solely by DLS relaxation relocations are dropped from
+.Pa .symtab
+unless
+.Fl r ,
+.Fl -emit-relocs ,
+or
+.Fl -discard-none
+is given.
+.Pp
+.It Cm nodls-relax
+Disable DLS GOT-slot anchor sharing and non-DLS marker-guided GOT-load folding
+without disabling other target linker relaxations.
 .Pp
 .It Cm nosectionheader
 Don't generate the section header table.

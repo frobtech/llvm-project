@@ -12,6 +12,7 @@
 #include "BPSectionOrderer.h"
 #include "CallGraphSort.h"
 #include "Config.h"
+#include "DlsRelax.h"
 #include "InputFiles.h"
 #include "LinkerScript.h"
 #include "MapFile.h"
@@ -414,6 +415,14 @@ static bool shouldKeepInSymtab(Ctx &ctx, const Defined &sym) {
   if (ctx.arg.discard == DiscardPolicy::All)
     return false;
 
+  // Drop local STT_NOTYPE `.L` marker symbols referenced solely by consumed
+  // DLS relaxation relocations unless `-r`, `--emit-relocs`, or
+  // `--discard-none` keeps them.
+  if (!ctx.arg.copyRelocs && ctx.dlsRelax && sym.type == STT_NOTYPE &&
+      sym.getName().starts_with(".L") &&
+      ctx.dlsRelax->elidedMarkerSyms.contains(&sym))
+    return false;
+
   // In ELF assembly .L symbols are normally discarded by the assembler.
   // If the assembler fails to do so, the linker discards them if
   // * --discard-locals is used.
@@ -445,27 +454,39 @@ bool elf::includeInSymtab(Ctx &ctx, const Symbol &b) {
   return b.hasFlag(USED) || !ctx.arg.gcSections;
 }
 
-// Scan local symbols to:
-//
-// - demote symbols defined relative to /DISCARD/ discarded input sections so
-//   that relocations referencing them will lead to errors.
-// - copy eligible symbols to .symTab
-static void demoteAndCopyLocalSymbols(Ctx &ctx) {
-  llvm::TimeTraceScope timeScope("Add local symbols");
-  auto symsVec =
-      std::make_unique<SmallVector<Symbol *, 0>[]>(ctx.objectFiles.size());
+// Demote local symbols defined relative to /DISCARD/ discarded input sections
+// so that relocations referencing them will lead to errors during
+// scanRelocations.
+static void demoteLocalSymbols(Ctx &ctx) {
+  llvm::TimeTraceScope timeScope("Demote local symbols");
   parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
     DenseMap<InputSection *, size_t> sectionIndexMap;
     for (Symbol *b : ctx.objectFiles[i]->getLocalSymbols()) {
       assert(b->isLocal() && "should have been caught in initializeSymbols()");
       auto *dr = dyn_cast<Defined>(b);
+      if (dr && dr->section && !dr->section->isLive())
+        demoteDefined(*dr, sectionIndexMap);
+    }
+  });
+}
+
+// Copy eligible local symbols to .symtab. Runs after prepareDlsGotRelaxation
+// (when !relocatable) so consumed `.L` DLS marker symbols can be omitted
+// before inserting their names into .strtab.
+static void copyLocalSymbols(Ctx &ctx) {
+  if (!ctx.in.symTab)
+    return;
+  llvm::TimeTraceScope timeScope("Add local symbols");
+  auto symsVec =
+      std::make_unique<SmallVector<Symbol *, 0>[]>(ctx.objectFiles.size());
+  parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
+    for (Symbol *b : ctx.objectFiles[i]->getLocalSymbols()) {
+      assert(b->isLocal() && "should have been caught in initializeSymbols()");
+      auto *dr = dyn_cast<Defined>(b);
       if (!dr)
         continue;
-
-      if (dr->section && !dr->section->isLive())
-        demoteDefined(*dr, sectionIndexMap);
-      else if (ctx.in.symTab && includeInSymtab(ctx, *b) &&
-               shouldKeepInSymtab(ctx, *dr))
+      assert(!dr->section || dr->section->isLive());
+      if (includeInSymtab(ctx, *b) && shouldKeepInSymtab(ctx, *dr))
         symsVec[i].push_back(b);
     }
   });
@@ -1552,6 +1573,7 @@ void Writer::finalizeAddressDependentContent() {
     bool changed = ctx.target->needsThunks
                        ? tc.createThunks(pass, ctx.outputSections)
                        : ctx.target->relaxOnce(pass);
+    changed |= relaxDlsNonDlsGroups(ctx);
     bool spilled = ctx.script->spillSections();
     changed |= spilled;
     ++pass;
@@ -1922,10 +1944,7 @@ void Writer::finalizeSections() {
 
   demoteSymbolsAndComputeIsPreemptible(ctx);
 
-  demoteAndCopyLocalSymbols(ctx);
-
-  if (ctx.arg.copyRelocs)
-    addSectionSymbols();
+  demoteLocalSymbols(ctx);
 
   // Change values of linker-script-defined symbols from placeholders (assigned
   // by declareSymbols) to actual definitions.
@@ -1971,6 +1990,13 @@ void Writer::finalizeSections() {
     }
 
     reportUndefinedSymbols(ctx);
+    // Discover R_DLS_RELAX marker groups, record consumed `.L` marker symbols
+    // for `.symtab` elision, and clear premature NEEDS_GOT flags before
+    // copyLocalSymbols and postScanRelocations run.
+    prepareDlsGotRelaxation(ctx);
+    copyLocalSymbols(ctx);
+    if (ctx.arg.copyRelocs)
+      addSectionSymbols();
     postScanRelocations(ctx);
 
     if (ctx.in.plt && ctx.in.plt->isNeeded())
@@ -2020,6 +2046,10 @@ void Writer::finalizeSections() {
         }
       }
     }
+  } else {
+    copyLocalSymbols(ctx);
+    if (ctx.arg.copyRelocs)
+      addSectionSymbols();
   }
 
   {
@@ -2052,6 +2082,9 @@ void Writer::finalizeSections() {
 
   if (ctx.in.mipsGot)
     ctx.in.mipsGot->build();
+
+  if (!ctx.arg.relocatable)
+    finalizeDlsGotAndSentinel(ctx);
 
   removeUnusedSyntheticSections(ctx);
   if (ctx.in.dlsRelrDyn && ctx.in.dlsRelrDyn->isNeeded()) {

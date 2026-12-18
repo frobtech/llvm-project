@@ -1586,6 +1586,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   // it is given.
   ctx.arg.zDls = getZFlag(args, "dls", "nodls", false);
   ctx.arg.zDlsNoSentinel = hasZOption(args, "dls-no-sentinel");
+  ctx.arg.zDlsRelax = getZFlag(args, "dls-relax", "nodls-relax", true);
   ctx.arg.zRelro = getZFlag(args, "relro", "norelro", true);
   ctx.arg.zRetpolineplt = hasZOption(args, "retpolineplt");
   ctx.arg.zRodynamic = hasZOption(args, "rodynamic");

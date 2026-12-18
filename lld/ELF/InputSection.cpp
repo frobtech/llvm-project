@@ -867,6 +867,7 @@ uint64_t InputSection::getRelocTargetVA(Ctx &ctx, const Relocation &r,
   case R_ADDEND_NEG:
     return -static_cast<uint64_t>(a);
   case R_RELAX_HINT:
+  case R_DLS_RELAX:
     return 0;
   case RE_ARM_SBREL:
     return r.sym->getVA(ctx, a) - getARMStaticBase(*r.sym);

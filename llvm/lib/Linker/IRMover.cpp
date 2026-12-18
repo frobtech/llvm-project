@@ -426,6 +426,8 @@ class IRLinker {
   ///  Update attributes while linking.
   void updateAttributes(GlobalValue &GV);
 
+  bool SrcIsNonDlsInMixedLink = false;
+
 public:
   IRLinker(Module &DstM, MDMapT &SharedMDs,
            IRMover::IdentifiedStructTypeSet &Set, std::unique_ptr<Module> SrcM,
@@ -944,6 +946,11 @@ Expected<Constant *> IRLinker::linkGlobalValueProto(GlobalValue *SGV,
         SGV->hasExactDefinition() && !DoneLinkingBodies) {
       NewGV = copyGlobalValueProto(SGV, /*ForDefinition=*/false);
       NeedsRenaming = true;
+    } else if (const auto *SGVar = dyn_cast<GlobalVariable>(SGV)) {
+      if (auto *DGVar = dyn_cast<GlobalVariable>(DGV);
+          DGVar && DGVar->isDeclaration() && SGVar->hasExactDefinition() &&
+          SGVar->hasAttribute("no-dls"))
+        DGVar->addAttribute("no-dls");
     }
   } else {
     // If we are done linking global value bodies (i.e. we are performing
@@ -1013,6 +1020,9 @@ Expected<Constant *> IRLinker::linkGlobalValueProto(GlobalValue *SGV,
 /// Update the initializers in the Dest module now that all globals that may be
 /// referenced are in Dest.
 void IRLinker::linkGlobalVariable(GlobalVariable &Dst, GlobalVariable &Src) {
+  if (SrcIsNonDlsInMixedLink && !Src.isDeclarationForLinker() &&
+      !Src.hasCommonLinkage())
+    Dst.addAttribute("no-dls-placement");
   // Figure out what the initializer looks like in the dest module.
   Mapper.scheduleMapGlobalInitializer(Dst, *Src.getInitializer());
 }
@@ -1516,6 +1526,18 @@ Error IRLinker::run() {
   // effect on the functions as the original module would have.
   copyModuleAttrToFunctions(*SrcM);
 
+  // Preserve per-definition DLS placement when linking across modules where
+  // only one has !"dls": definitions originating in the non-DLS module stay in
+  // standard .data/.bss sections via the placement-only attribute without
+  // suppressing GOT accesses on declarations or non-prevailing ODR/weak copies.
+  const bool MixedDls = SrcM->getDls() != DstM.getDls();
+  if (MixedDls && !DstM.getDls()) {
+    for (GlobalVariable &GV : DstM.globals())
+      if (!GV.isDeclarationForLinker() && !GV.hasCommonLinkage())
+        GV.addAttribute("no-dls-placement");
+  }
+  SrcIsNonDlsInMixedLink = MixedDls && !SrcM->getDls();
+
   std::reverse(Worklist.begin(), Worklist.end());
   while (!Worklist.empty()) {
     GlobalValue *GV = Worklist.back();
@@ -1587,6 +1609,13 @@ Error IRLinker::run() {
         DstM.insertGlobalVariable(NewGV);
       }
     }
+  }
+
+  if (MixedDls) {
+    for (GlobalVariable &GV : DstM.globals())
+      if (GV.isDeclarationForLinker() || GV.hasCommonLinkage())
+        GV.setAttributes(GV.getAttributes().removeAttribute(
+            DstM.getContext(), "no-dls-placement"));
   }
 
   // Merge the module flags into the DstM module.

@@ -852,6 +852,21 @@ recordTypeIdCompatibleVtableReferences(ModuleSummaryIndex &Index,
   }
 }
 
+// Whether a definition may be placed in ELF Dynamically Linked Storage when
+// its module is compiled. Such a variable is not at a fixed offset from the
+// code that refers to it, so its summary must not say it is dso_local:
+// ThinLTO propagates that to declarations in other modules, and a module
+// compiled without DLS would then refer to the variable directly. This is
+// conservative, since the summary is computed without the target: saying that
+// a variable is not dso_local only costs other modules a GOT reference.
+static bool mayBeDls(const GlobalValue &GV) {
+  if (!GV.getParent()->getDls())
+    return false;
+  const auto *GVar = dyn_cast_or_null<GlobalVariable>(GV.getAliaseeObject());
+  return GVar && !GVar->isConstant() && !GVar->isThreadLocal() &&
+         !GVar->hasAttribute("no-dls");
+}
+
 static void computeVariableSummary(ModuleSummaryIndex &Index,
                                    const GlobalVariable &V,
                                    DenseSet<GlobalValue::GUID> &CantBePromoted,
@@ -866,8 +881,9 @@ static void computeVariableSummary(ModuleSummaryIndex &Index,
   bool NonRenamableLocal = isNonRenamableLocal(V);
   GlobalValueSummary::GVFlags Flags(
       V.getLinkage(), V.getVisibility(), NonRenamableLocal,
-      /* Live = */ false, V.isDSOLocal(), V.canBeOmittedFromSymbolTable(),
-      GlobalValueSummary::Definition, /* NoRenameOnPromotion = */ false);
+      /* Live = */ false, V.isDSOLocal() && !mayBeDls(V),
+      V.canBeOmittedFromSymbolTable(), GlobalValueSummary::Definition,
+      /* NoRenameOnPromotion = */ false);
 
   VTableFuncList VTableFuncs;
   // If splitting is not enabled, then we compute the summary information
@@ -913,8 +929,9 @@ static void computeAliasSummary(ModuleSummaryIndex &Index, const GlobalAlias &A,
   bool NonRenamableLocal = isNonRenamableLocal(A);
   GlobalValueSummary::GVFlags Flags(
       A.getLinkage(), A.getVisibility(), NonRenamableLocal,
-      /* Live = */ false, A.isDSOLocal(), A.canBeOmittedFromSymbolTable(),
-      GlobalValueSummary::Definition, /* NoRenameOnPromotion = */ false);
+      /* Live = */ false, A.isDSOLocal() && !mayBeDls(A),
+      A.canBeOmittedFromSymbolTable(), GlobalValueSummary::Definition,
+      /* NoRenameOnPromotion = */ false);
   auto AS = std::make_unique<AliasSummary>(Flags);
   auto AliaseeVI = Index.getValueInfo(Aliasee->getGUID());
   assert(AliaseeVI && "Alias expects aliasee summary to be available");

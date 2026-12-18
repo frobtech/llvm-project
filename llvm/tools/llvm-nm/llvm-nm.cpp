@@ -891,6 +891,8 @@ static char getSymbolNMTypeChar(ELFObjectFileBase &Obj,
       return 'N';
     if (!(Flags & ELF::SHF_WRITE))
       return 'n';
+  } else if (Obj.isDlsSymbol(I->getRawDataRefImpl())) {
+    return 'd';
   }
 
   return '?';
@@ -1131,15 +1133,18 @@ static char getNMSectionTagAndName(SymbolicFile &Obj, basic_symbol_iterator I,
         return '?';
       }
 
-      if (*SecIOrErr == ELFObj->section_end())
-        return '?';
-
-      Expected<StringRef> NameOrErr = (*SecIOrErr)->getName();
-      if (!NameOrErr) {
-        consumeError(NameOrErr.takeError());
-        return '?';
+      if (*SecIOrErr == ELFObj->section_end()) {
+        if (!ELFObj->isDlsSymbol(I->getRawDataRefImpl()))
+          return '?';
+        SecName = "*DLS*";
+      } else {
+        Expected<StringRef> NameOrErr = (*SecIOrErr)->getName();
+        if (!NameOrErr) {
+          consumeError(NameOrErr.takeError());
+          return '?';
+        }
+        SecName = *NameOrErr;
       }
-      SecName = *NameOrErr;
     }
   }
 

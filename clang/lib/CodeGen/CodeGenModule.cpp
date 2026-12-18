@@ -3719,6 +3719,8 @@ void CodeGenModule::setSectionAndTargetAttributes(GlobalDecl GD,
         GV->addAttribute("rodata-section", SA->getName());
       if (auto *SA = D->getAttr<PragmaClangRelroSectionAttr>())
         GV->addAttribute("relro-section", SA->getName());
+      if (D->hasAttr<NoDlsAttr>())
+        GV->addAttribute("no-dls");
     }
 
     if (auto *F = dyn_cast<llvm::Function>(GO)) {
@@ -6186,6 +6188,9 @@ CodeGenModule::GetOrCreateLLVMGlobal(StringRef MangledName, llvm::Type *Ty,
     // Handle dropped DLL attributes.
     if (D && shouldDropDLLAttribute(D, Entry))
       Entry->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+    if (D && D->hasAttr<NoDlsAttr>())
+      if (auto *EGV = dyn_cast<llvm::GlobalVariable>(Entry))
+        EGV->addAttribute("no-dls");
 
     if (LangOpts.OpenMP && !LangOpts.OpenMPSimd && D)
       getOpenMPRuntime().registerTargetGlobalVariable(D, Entry);
@@ -6298,6 +6303,8 @@ CodeGenModule::GetOrCreateLLVMGlobal(StringRef MangledName, llvm::Type *Ty,
     // Handle code model attribute
     if (const auto *CMA = D->getAttr<CodeModelAttr>())
       GV->setCodeModel(CMA->getModel());
+    if (D->hasAttr<NoDlsAttr>())
+      GV->addAttribute("no-dls");
 
     // Check if we a have a const declaration with an initializer, we may be
     // able to emit it as available_externally to expose it's value to the

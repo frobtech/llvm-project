@@ -7969,6 +7969,33 @@ initialization provided by executing the default constructor.
   }];
 }
 
+def NoDlsDocs : Documentation {
+  let Category = DocCatVariable;
+  let Content = [{
+The ``no_dls`` attribute can be placed on non-TLS variables with static storage
+duration.
+It has an effect when ELF Dynamically Linked Storage is in use (see ``-fdls``).
+
+On a variable definition, ``no_dls`` keeps the object out of ``SHF_DLS``
+sections: it goes in standard ``.data`` or ``.bss`` sections rather than
+``.dlsdata`` or ``.dlsbss``, or in its explicit section without the ``SHF_DLS``
+flag.
+This acts as an escape hatch for writable globals—including ``const`` variables
+that require dynamic initialization, non-trivial destruction, or ``mutable``
+subobjects—that must remain at a fixed link-time displacement from the module's
+code image (for example, symbols referenced directly by PC-relative inline
+assembly), or writable globals that share a non-DLS custom section.
+On a definition whose storage is already read-only constant data, the attribute
+has no effect.
+It is ignored, with a warning if it is written on the definition itself rather
+than inherited from an earlier declaration.
+
+On an ``extern`` declaration, ``no_dls`` promises that the defining translation
+unit does not place the object in an ``SHF_DLS`` section, allowing direct
+PC-relative accesses when symbol visibility permits.
+  }];
+}
+
 def CallbackDocs : Documentation {
   let Category = DocCatFunction;
   let Content = [{

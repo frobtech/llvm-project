@@ -15465,6 +15465,24 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
     }
   }
 
+  if (GlobalStorage && !var->isInvalidDecl() &&
+      var->isThisDeclarationADefinition() == VarDecl::Definition &&
+      !type->isDependentType() && (!Init || !Init->isValueDependent())) {
+    if (const auto *NDA = var->getAttr<NoDlsAttr>()) {
+      if (HasConstInit &&
+          var->needsDestruction(Context) != QualType::DK_cxx_destructor &&
+          type.isConstantStorage(Context, /*ExcludeCtor=*/Init != nullptr,
+                                 /*ExcludeDtor=*/true)) {
+        // An attribute inherited from an earlier declaration is the way to
+        // tell other translation units that the variable is not in DLS, so
+        // only an attribute written on the definition itself is diagnosed.
+        if (!NDA->isInherited())
+          Diag(NDA->getLocation(), diag::warn_attribute_ignored) << NDA;
+        var->dropAttr<NoDlsAttr>();
+      }
+    }
+  }
+
   // Apply section attributes and pragmas to global variables.
   if (GlobalStorage && var->isThisDeclarationADefinition() &&
       !inTemplateInstantiation()) {

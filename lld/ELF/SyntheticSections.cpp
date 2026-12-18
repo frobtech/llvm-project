@@ -1404,7 +1404,7 @@ std::vector<std::pair<int32_t, uint64_t>> DynamicSection::computeContents() {
     addInSec(DT_VERNEED, *ctx.in.verNeed);
     unsigned needNum = 0;
     for (SharedFile *f : ctx.sharedFiles)
-      if (!f->verneedInfo.empty())
+      if (!f->verneedInfo.empty() || f->glibcAbiDlsId != 0)
         ++needNum;
     addInt(DT_VERNEEDNUM, needNum);
   }
@@ -3751,13 +3751,49 @@ void elf::addVerneed(Ctx &ctx, Symbol &ss) {
   ss.versionId = file.verneedInfo[ss.versionId].id;
 }
 
+void elf::addDlsVerneed(Ctx &ctx) {
+  if (!ctx.in.verNeed)
+    return;
+  bool hasDls = llvm::any_of(ctx.inputSections, [](InputSection *s) {
+    return s->isLive() && (s->flags & SHF_ALLOC) && (s->flags & SHF_DLS);
+  });
+  if (!hasDls)
+    return;
+
+  for (SharedFile *f : ctx.sharedFiles) {
+    if (!f->soName.starts_with("libc.so."))
+      continue;
+    bool hasGlibc2Verdef =
+        llvm::any_of(f->verdefs, [&](const SharedFile::Verdef &vd) {
+          if (vd.name == 0)
+            return false;
+          return StringRef(f->getStringTable().data() + vd.name)
+              .starts_with("GLIBC_2.");
+        });
+    if (!hasGlibc2Verdef)
+      continue;
+    bool alreadyReferenced = false;
+    for (unsigned i = 0; i != f->verneedInfo.size(); ++i) {
+      if (f->verneedInfo[i].id == 0)
+        continue;
+      if (StringRef(f->getStringTable().data() + f->verdefs[i].name) ==
+          "GLIBC_ABI_DLS")
+        alreadyReferenced = true;
+    }
+    if (!alreadyReferenced) {
+      f->isNeeded = true;
+      f->glibcAbiDlsId = ++ctx.vernauxNum + getVerDefNum(ctx);
+    }
+  }
+}
+
 VersionNeedSection::VersionNeedSection(Ctx &ctx)
     : SyntheticSection(ctx, ".gnu.version_r", SHT_GNU_verneed, SHF_ALLOC,
                        sizeof(uint32_t)) {}
 
 void VersionNeedSection::finalizeContents() {
   for (SharedFile *f : ctx.sharedFiles) {
-    if (f->verneedInfo.empty())
+    if (f->verneedInfo.empty() && f->glibcAbiDlsId == 0)
       continue;
     verneeds.emplace_back();
     Verneed &vn = verneeds.back();
@@ -3784,6 +3820,12 @@ void VersionNeedSection::finalizeContents() {
           {hashSysV(ver),
            {uint16_t(++ctx.vernauxNum + getVerDefNum(ctx)), false},
            ctx.in.dynStrTab->addString(ver)});
+    }
+    if (f->glibcAbiDlsId != 0) {
+      const char *ver = "GLIBC_ABI_DLS";
+      vn.vernauxs.push_back({hashSysV(ver),
+                             {f->glibcAbiDlsId, false},
+                             ctx.in.dynStrTab->addString(ver)});
     }
   }
 

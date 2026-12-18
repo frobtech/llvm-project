@@ -389,6 +389,8 @@ public:
 
   // Used for --as-needed
   std::atomic<bool> isNeeded;
+  // Non-zero Vernaux ID if GLIBC_ABI_DLS is synthesized for this DSO.
+  uint16_t glibcAbiDlsId = 0;
 
   // Non-weak undefined symbols which are not yet resolved when the SO is
   // parsed. Only filled for `--no-allow-shlib-undefined`.

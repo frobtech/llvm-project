@@ -75,6 +75,7 @@ LLVM_ABI StringRef getELFRelocationTypeName(uint32_t Machine, uint32_t Type);
 LLVM_ABI StringRef getRISCVVendorRelocationTypeName(uint32_t Type,
                                                     StringRef Vendor);
 LLVM_ABI uint32_t getELFRelativeRelocationType(uint32_t Machine);
+LLVM_ABI uint32_t getELFDlsRelativeRelocationType(uint32_t Machine);
 LLVM_ABI StringRef getELFSectionTypeName(uint32_t Machine, uint32_t Type);
 
 // Subclasses of ELFFile may need this for template instantiation
@@ -174,6 +175,12 @@ bool checkSectionOffsets(const typename ELFT::Phdr &Phdr,
   if (Sec.sh_type == ELF::SHT_NOBITS)
     return true;
 
+  // A .dlsbss-only or empty-SHF_DLS PT_DLS segment has p_filesz == 0 and
+  // p_offset == 0; an empty SHT_PROGBITS SHF_DLS section belongs to it.
+  if (Phdr.p_type == ELF::PT_DLS && Phdr.p_filesz == 0 &&
+      (Sec.sh_flags & ELF::SHF_DLS) != 0 && Sec.sh_size == 0)
+    return true;
+
   if (Sec.sh_offset < Phdr.p_offset)
     return false;
 
@@ -191,15 +198,24 @@ bool checkSectionVMA(const typename ELFT::Phdr &Phdr,
   if (!(Sec.sh_flags & ELF::SHF_ALLOC))
     return true;
 
+  bool IsDlsbss =
+      (Sec.sh_type == ELF::SHT_NOBITS) && ((Sec.sh_flags & ELF::SHF_DLS) != 0);
+  // A .dlsbss-only PT_DLS segment has p_vaddr == 0 and p_filesz == 0,
+  // while its SHT_NOBITS SHF_DLS section(s) retain synthetic sh_addr.
+  if (Phdr.p_type == ELF::PT_DLS && Phdr.p_filesz == 0 &&
+      (Sec.sh_flags & ELF::SHF_DLS) != 0 && (IsDlsbss || Sec.sh_size == 0))
+    return Sec.sh_size <= Phdr.p_memsz;
+
   if (Sec.sh_addr < Phdr.p_vaddr)
     return false;
 
   bool IsTbss =
       (Sec.sh_type == ELF::SHT_NOBITS) && ((Sec.sh_flags & ELF::SHF_TLS) != 0);
-  // .tbss is special, it only has memory in PT_TLS and has NOBITS properties.
+  // .tbss and .dlsbss only occupy memory in PT_TLS and PT_DLS.
   bool IsTbssInNonTLS = IsTbss && Phdr.p_type != ELF::PT_TLS;
+  bool IsDlsbssInNonDls = IsDlsbss && Phdr.p_type != ELF::PT_DLS;
   // Only non-empty sections can be at the end of a segment.
-  if (Sec.sh_size == 0 || IsTbssInNonTLS)
+  if (Sec.sh_size == 0 || IsTbssInNonTLS || IsDlsbssInNonDls)
     return Sec.sh_addr + 1 <= Phdr.p_vaddr + Phdr.p_memsz;
   return Sec.sh_addr + Sec.sh_size <= Phdr.p_vaddr + Phdr.p_memsz;
 }
@@ -380,6 +396,7 @@ public:
   void getRelocationTypeName(uint32_t Type,
                              SmallVectorImpl<char> &Result) const;
   uint32_t getRelativeRelocationType() const;
+  uint32_t getDlsRelativeRelocationType() const;
 
   std::string getDynamicTagAsString(unsigned Arch, uint64_t Type) const;
   std::string getDynamicTagAsString(uint64_t Type) const;
@@ -430,7 +447,8 @@ public:
     return getSectionContentsAsArray<Elf_Relr>(Sec);
   }
 
-  std::vector<Elf_Rel> decode_relrs(Elf_Relr_Range relrs) const;
+  std::vector<Elf_Rel> decode_relrs(Elf_Relr_Range relrs,
+                                    bool IsDls = false) const;
 
   Expected<uint64_t> getCrelHeader(ArrayRef<uint8_t> Content) const;
   using RelsOrRelas = std::pair<std::vector<Elf_Rel>, std::vector<Elf_Rela>>;
@@ -785,6 +803,11 @@ void ELFFile<ELFT>::getRelocationTypeName(uint32_t Type,
 template <class ELFT>
 uint32_t ELFFile<ELFT>::getRelativeRelocationType() const {
   return getELFRelativeRelocationType(getHeader().e_machine);
+}
+
+template <class ELFT>
+uint32_t ELFFile<ELFT>::getDlsRelativeRelocationType() const {
+  return getELFDlsRelativeRelocationType(getHeader().e_machine);
 }
 
 template <class ELFT>

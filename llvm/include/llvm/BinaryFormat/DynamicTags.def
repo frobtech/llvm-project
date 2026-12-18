@@ -96,6 +96,12 @@ DYNAMIC_TAG(RELRSZ, 35)  // Size of Relr relocation table.
 DYNAMIC_TAG(RELR, 36)    // Address of relocation table (Relr entries).
 DYNAMIC_TAG(RELRENT, 37) // Size of a Relr relocation entry.
 
+// Packed relative relocations biased by the PT_DLS runtime arena base.
+// The values are provisional
+// (see https://github.com/frobtech/gabi/compare/relro...dls).
+DYNAMIC_TAG(DLS_RELR, 42)   // Address of PT_DLS Relr relocation table.
+DYNAMIC_TAG(DLS_RELRSZ, 43) // Size of PT_DLS Relr relocation table.
+
 // TODO: Experimental CREL relocations. LLVM will change the value and
 // break compatibility in the future.
 DYNAMIC_TAG(CREL,  0x40000026)   // CREL relocation table

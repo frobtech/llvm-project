@@ -1952,7 +1952,8 @@ disassembleObject(ObjectFile &Obj, const ObjectFile &DbgObj,
     section_iterator SecI = unwrapOrError(Symbol.getSection(), FileName);
     if (SecI != Obj.section_end())
       AllSymbols[*SecI].push_back(createSymbolInfo(Obj, Symbol));
-    else
+    else if (const auto *ELFObj = dyn_cast<ELFObjectFileBase>(&Obj);
+             !ELFObj || !ELFObj->isDlsSymbol(Symbol.getRawDataRefImpl()))
       AbsoluteSymbols.push_back(createSymbolInfo(Obj, Symbol));
   }
 
@@ -3199,9 +3200,12 @@ void Dumper::printSymbol(const SymbolRef &Symbol,
   bool Absolute = Flags & SymbolRef::SF_Absolute;
   bool Common = Flags & SymbolRef::SF_Common;
   bool Hidden = Flags & SymbolRef::SF_Hidden;
+  bool IsDls = false;
+  if (const auto *ELFObj = dyn_cast<ELFObjectFileBase>(&O))
+    IsDls = ELFObj->isDlsSymbol(Symbol.getRawDataRefImpl());
 
   char GlobLoc = ' ';
-  if ((Section != O.section_end() || Absolute) && !Weak)
+  if ((Section != O.section_end() || Absolute || IsDls) && !Weak)
     GlobLoc = Global ? 'g' : 'l';
   char IFunc = ' ';
   if (O.isELF()) {
@@ -3241,7 +3245,9 @@ void Dumper::printSymbol(const SymbolRef &Symbol,
   } else if (Common) {
     outs() << "*COM*";
   } else if (Section == O.section_end()) {
-    if (O.isXCOFF()) {
+    if (IsDls) {
+      outs() << "*DLS*";
+    } else if (O.isXCOFF()) {
       XCOFFSymbolRef XCOFFSym = cast<const XCOFFObjectFile>(O).toSymbolRef(
           Symbol.getRawDataRefImpl());
       if (XCOFF::N_DEBUG == XCOFFSym.getSectionNumber())

@@ -1,0 +1,199 @@
+## Test llvm-readobj and llvm-readelf support for generic ELF Dynamically
+## Linked Storage constructs: SHF_DLS ('P'), PT_DLS, SHN_DLS, and
+## DT_DLS_RELR / DT_DLS_RELRSZ.
+
+# RUN: yaml2obj %s --docnum=1 -o %t.o
+# RUN: llvm-readobj -S -l -s -d %t.o | FileCheck %s --check-prefix=LLVM
+# RUN: llvm-readelf -S -l -s -d -r %t.o | FileCheck %s --check-prefix=GNU
+# RUN: llvm-readelf --section-details %t.o | FileCheck %s --check-prefix=DETAILS
+
+## Test .dlsbss-only PT_DLS segment mapping.
+# RUN: yaml2obj %s --docnum=2 -o %t.bssonly
+# RUN: llvm-readelf -l %t.bssonly | FileCheck %s --check-prefix=BSSONLY
+
+# LLVM:      Name: .dlsdata
+# LLVM-NEXT: Type: SHT_PROGBITS
+# LLVM-NEXT: Flags [ (0x4003)
+# LLVM-NEXT:   SHF_ALLOC (0x2)
+# LLVM-NEXT:   SHF_DLS (0x4000)
+# LLVM-NEXT:   SHF_WRITE (0x1)
+# LLVM-NEXT: ]
+# LLVM:      Name: .dlsbss
+# LLVM-NEXT: Type: SHT_NOBITS
+# LLVM-NEXT: Flags [ (0x4003)
+# LLVM-NEXT:   SHF_ALLOC (0x2)
+# LLVM-NEXT:   SHF_DLS (0x4000)
+# LLVM-NEXT:   SHF_WRITE (0x1)
+# LLVM-NEXT: ]
+
+# LLVM:      Type: PT_DLS (0x8)
+# LLVM-NEXT: Offset: 0x{{[0-9A-F]+}}
+# LLVM-NEXT: VirtualAddress: 0x1018
+# LLVM-NEXT: PhysicalAddress: 0x1018
+# LLVM-NEXT: FileSize: 4
+# LLVM-NEXT: MemSize: 24
+# LLVM-NEXT: Flags [ (0x4)
+# LLVM-NEXT:   PF_R (0x4)
+# LLVM-NEXT: ]
+# LLVM-NEXT: Alignment: 16
+
+# LLVM:      DynamicSection [
+# LLVM-NEXT:   Tag                Type       Name/Value
+# LLVM-NEXT:   0x000000000000002A DLS_RELR   0x1010
+# LLVM-NEXT:   0x000000000000002B DLS_RELRSZ 8 (bytes)
+# LLVM-NEXT:   0x0000000000000000 NULL       0x0
+# LLVM-NEXT: ]
+
+# LLVM:      Name: g_dls
+# LLVM-NEXT: Value: 0x10
+# LLVM-NEXT: Size: 8
+# LLVM-NEXT: Binding: Global (0x1)
+# LLVM-NEXT: Type: Object (0x1)
+# LLVM-NEXT: Other: 0
+# LLVM-NEXT: Section: DLS (0xFFF3)
+
+# GNU: .dlsdata PROGBITS 0000000000001018 {{[0-9a-f]+}} 000004 00 WAP 0 0 4
+# GNU: .dlsbss  NOBITS   0000000000001020 {{[0-9a-f]+}} 000010 00 WAP 0 0 16
+# GNU: Key to Flags:
+# GNU: P (DLS)
+# GNU: DLS 0x{{[0-9a-f]+}} 0x0000000000001018 0x0000000000001018 0x000004 0x000018 R   0x10
+# GNU: Section to Segment mapping:
+# GNU:  00     .text .relr.dls.dyn .dlsdata {{$}}
+# GNU:  01     .dlsdata .dlsbss {{$}}
+# GNU: 0x000000000000002a (DLS_RELR)   0x1010
+# GNU: 0x000000000000002b (DLS_RELRSZ) 8 (bytes)
+# GNU: Relocation section '.relr.dls.dyn' at offset 0x{{[0-9a-f]+}} contains 1 entries:
+# GNU-NOT: g_dls
+# GNU: 0000000000002008{{$}}
+# GNU: 0000000000000000     4 OBJECT  LOCAL  DEFAULT  DLS l_dls
+# GNU: 0000000000000010     8 OBJECT  GLOBAL DEFAULT  DLS g_dls
+
+# DETAILS: [0000000000004003]: WRITE, ALLOC, DLS
+
+# BSSONLY: DLS 0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000010 R   0x8
+# BSSONLY:  01     .dlsbss {{$}}
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .text
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_ALLOC, SHF_EXECINSTR ]
+    Address:      0x1000
+    Content:      "C3909090909090909090909090909090"
+    AddressAlign: 16
+  - Name:         .relr.dls.dyn
+    Type:         SHT_RELR
+    Flags:        [ SHF_ALLOC ]
+    Address:      0x1010
+    AddressAlign: 8
+    Entries:      [ 0x2008 ]
+  - Name:         .dlsdata
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1018
+    Size:         4
+    AddressAlign: 4
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1020
+    Offset:       0xCC
+    Size:         16
+    AddressAlign: 16
+  - Name:         .dynamic
+    Type:         SHT_DYNAMIC
+    Flags:        [ SHF_WRITE, SHF_ALLOC ]
+    Address:      0x2010
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1010
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+Symbols:
+  - Name:    l_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x0
+    Size:    4
+    Binding: STB_LOCAL
+  - Name:    g_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x10
+    Size:    8
+    Binding: STB_GLOBAL
+DynamicSymbols:
+  - Name:    g_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x10
+    Size:    8
+    Binding: STB_GLOBAL
+ProgramHeaders:
+  - Type:     PT_LOAD
+    Flags:    [ PF_R, PF_X ]
+    VAddr:    0x1000
+    FirstSec: .text
+    LastSec:  .dlsdata
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    VAddr:    0x1018
+    FileSize: 4
+    MemSize:  24
+    Align:    16
+    FirstSec: .dlsdata
+    LastSec:  .dlsbss
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .relr.dls.dyn
+    Type:         SHT_RELR
+    Flags:        [ SHF_ALLOC ]
+    Address:      0x1000
+    Entries:      [ 0x2000 ]
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x2000
+    Size:         16
+    AddressAlign: 8
+  - Name:         .dynamic
+    Type:         SHT_DYNAMIC
+    Flags:        [ SHF_WRITE, SHF_ALLOC ]
+    Address:      0x2010
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1000
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+DynamicSymbols: []
+ProgramHeaders:
+  - Type:     PT_LOAD
+    Flags:    [ PF_R ]
+    VAddr:    0x1000
+    FirstSec: .relr.dls.dyn
+    LastSec:  .relr.dls.dyn
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    Offset:   0x0
+    VAddr:    0x0
+    PAddr:    0x0
+    FileSize: 0x0
+    MemSize:  0x10
+    Align:    0x8
+    FirstSec: .dlsbss
+    LastSec:  .dlsbss

@@ -627,6 +627,8 @@ Makes programs 10x faster by doing Special New Thing.
 
 ### Changes to the LLVM tools
 
+* Added generic ELF Dynamically Linked Storage (`DLS`) support (`SHF_DLS` / `'D'` in MC and `'P'` in `llvm-readelf`, `PT_DLS`, `SHN_DLS`, `DT_DLS_RELR` / `DT_DLS_RELRSZ`) across `llvm-mc`, `llvm-readobj`, `llvm-readelf`, `yaml2obj`, and `obj2yaml`.
+
 * `llvm-mc` now supports `--verify[=<prefixes>]` to check diagnostics against `<prefix>-<kind> {{...}}` comments in the input instead of printing them.
 
 * `opt` and `llc` load `-load-pass-plugin` plugins after parsing the command line, so a loaded plugin's options are no longer accepted as ordinary options.

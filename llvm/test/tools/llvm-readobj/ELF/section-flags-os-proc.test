@@ -58,6 +58,7 @@
 # OS-PROC-LLVM-NEXT: Flags [ (0xFFFFFFFF)
 # OS-PROC-LLVM-NEXT:   SHF_ALLOC (0x2)
 # OS-PROC-LLVM-NEXT:   SHF_COMPRESSED (0x800)
+# OS-PROC-LLVM-NEXT:   SHF_DLS (0x4000)
 # OS-PROC-LLVM-NEXT:   SHF_EXCLUDE (0x80000000)
 # OS-PROC-LLVM-NEXT:   SHF_EXECINSTR (0x4)
 # OS-PROC-LLVM-NEXT:   SHF_GNU_RETAIN (0x200000)
@@ -84,7 +85,7 @@
 # OS-PROC-GNU-NEXT:  [ 8] .both.flags.high       PROGBITS 0000000000000000 000040 000000 00 Rop            0   0  0
 # OS-PROC-GNU-NEXT:  [ 9] .both.flags.mask       PROGBITS 0000000000000000 000040 000000 00  op            0   0  0
 # OS-PROC-GNU-NEXT:  [10] .exclude               PROGBITS 0000000000000000 000040 000000 00   E            0   0  0
-# OS-PROC-GNU-NEXT:  [11] .all.possible          PROGBITS 0000000000000000 000040 000000 00 WAXMSILOGTCopx 0   0  0
+# OS-PROC-GNU-NEXT:  [11] .all.possible          PROGBITS 0000000000000000 000040 000000 00 WAXMSILOGTCPopx 0   0  0
 
 ## Use an arbitrary EM_* machine type that does not have specific SHF_* OS/Processor
 ## flags to test what we dump when bits in the OS and processor specific ranges are set.

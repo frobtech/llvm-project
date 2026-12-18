@@ -412,6 +412,8 @@ protected:
   DynRegionInfo DynRelaRegion;
   DynRegionInfo DynCrelRegion;
   DynRegionInfo DynRelrRegion;
+  DynRegionInfo DynDlsRelrRegion;
+  std::optional<uint64_t> DtDlsRelrAddr;
   DynRegionInfo DynPLTRelRegion;
   std::optional<DynRegionInfo> DynSymRegion;
   DynRegionInfo DynSymTabShndxRegion;
@@ -1118,6 +1120,8 @@ ELFDumper<ELFT>::getSymbolSectionIndex(const Elf_Sym &Symbol, unsigned SymIndex,
     return CreateErr("SHN_ABS");
   if (Ndx == ELF::SHN_COMMON)
     return CreateErr("SHN_COMMON");
+  if (Ndx == ELF::SHN_DLS)
+    return CreateErr("SHN_DLS");
   return CreateErr("SHN_LORESERVE", Ndx - SHN_LORESERVE);
 }
 
@@ -1246,7 +1250,8 @@ constexpr EnumStringDef<unsigned, 2> ElfSectionFlagsDefs[] = {
     ENUM_ENT(SHF_STRINGS, "S"),    ENUM_ENT(SHF_INFO_LINK, "I"),
     ENUM_ENT(SHF_LINK_ORDER, "L"), ENUM_ENT(SHF_OS_NONCONFORMING, "O"),
     ENUM_ENT(SHF_GROUP, "G"),      ENUM_ENT(SHF_TLS, "T"),
-    ENUM_ENT(SHF_COMPRESSED, "C"), ENUM_ENT(SHF_EXCLUDE, "E"),
+    ENUM_ENT(SHF_COMPRESSED, "C"), ENUM_ENT(SHF_DLS, "P"),
+    ENUM_ENT(SHF_EXCLUDE, "E"),
 };
 constexpr auto ElfSectionFlags = BUILD_ENUM_STRINGS(ElfSectionFlagsDefs);
 
@@ -1417,6 +1422,7 @@ static StringRef segmentTypeToString(unsigned Arch, unsigned Type) {
     LLVM_READOBJ_ENUM_CASE(ELF, PT_SHLIB);
     LLVM_READOBJ_ENUM_CASE(ELF, PT_PHDR);
     LLVM_READOBJ_ENUM_CASE(ELF, PT_TLS);
+    LLVM_READOBJ_ENUM_CASE(ELF, PT_DLS);
 
     LLVM_READOBJ_ENUM_CASE(ELF, PT_GNU_EH_FRAME);
     LLVM_READOBJ_ENUM_CASE(ELF, PT_SUNW_UNWIND);
@@ -1874,8 +1880,8 @@ ELFDumper<ELFT>::ELFDumper(const object::ELFObjectFile<ELFT> &O,
     : ObjDumper(Writer, O.getFileName()), ObjF(O), Obj(O.getELFFile()),
       FileName(O.getFileName()), DynRelRegion(O, *this),
       DynRelaRegion(O, *this), DynCrelRegion(O, *this), DynRelrRegion(O, *this),
-      DynPLTRelRegion(O, *this), DynSymTabShndxRegion(O, *this),
-      DynamicTable(O, *this) {
+      DynDlsRelrRegion(O, *this), DynPLTRelRegion(O, *this),
+      DynSymTabShndxRegion(O, *this), DynamicTable(O, *this) {
   if (!O.IsContentValid())
     return;
 
@@ -2069,6 +2075,16 @@ template <typename ELFT> void ELFDumper<ELFT>::parseDynamicTable() {
       DynRelrRegion.EntSizePrintName = Dyn.d_tag == ELF::DT_RELRENT
                                            ? "DT_RELRENT value"
                                            : "DT_ANDROID_RELRENT value";
+      break;
+    case ELF::DT_DLS_RELR:
+      DtDlsRelrAddr = Dyn.getPtr();
+      DynDlsRelrRegion.Addr = toMappedAddr(Dyn.getTag(), Dyn.getPtr());
+      DynDlsRelrRegion.EntSize = sizeof(Elf_Relr);
+      break;
+    case ELF::DT_DLS_RELRSZ:
+      DynDlsRelrRegion.Size = Dyn.getVal();
+      DynDlsRelrRegion.SizePrintName = "DT_DLS_RELRSZ value";
+      DynDlsRelrRegion.EntSize = sizeof(Elf_Relr);
       break;
     case ELF::DT_PLTREL:
       if (Dyn.getVal() == DT_REL)
@@ -2434,6 +2450,7 @@ std::string ELFDumper<ELFT>::getDynamicEntry(uint64_t Type,
   case DT_PREINIT_ARRAYSZ:
   case DT_RELRSZ:
   case DT_RELRENT:
+  case DT_DLS_RELRSZ:
   case DT_AARCH64_AUTH_RELRSZ:
   case DT_AARCH64_AUTH_RELRENT:
   case DT_ANDROID_RELSZ:
@@ -4031,7 +4048,7 @@ template <class ELFT> void GNUELFDumper<ELFT>::printRelr(const Elf_Shdr &Sec) {
     std::tie(Symtab, Strtab) = this->getSymtabAndStrtab();
     if (Symtab.size() && Strtab) {
       for (auto [I, Sym] : enumerate(Symtab)) {
-        if (!Sym.st_shndx)
+        if (!Sym.st_shndx || Sym.st_shndx == ELF::SHN_DLS)
           continue;
         Syms.emplace_back(Sym.st_value,
                           this->getFullSymbolName(Sym, I, ArrayRef<Elf_Word>(),
@@ -4121,7 +4138,7 @@ static void printSectionDescription(formatted_raw_ostream &OS,
   OS << "  L (link order), O (extra OS processing required), G (group), T "
         "(TLS),\n";
   OS << "  C (compressed), x (unknown), o (OS specific), E (exclude),\n";
-  OS << "  R (retain)";
+  OS << "  R (retain), P (DLS)";
 
   if (EMachine == EM_X86_64)
     OS << ", l (large)";
@@ -4244,6 +4261,8 @@ std::string GNUELFDumper<ELFT>::getSymbolSectionNdx(
     return "ABS";
   case ELF::SHN_COMMON:
     return "COM";
+  case ELF::SHN_DLS:
+    return "DLS";
   case ELF::SHN_XINDEX: {
     Expected<uint32_t> IndexOrErr =
         object::getExtendedSymbolTableIndex<ELFT>(Symbol, SymIndex, ShndxTable);
@@ -4621,7 +4640,8 @@ template <class ELFT> void GNUELFDumper<ELFT>::printSectionDetails() {
         {SHF_STRINGS, "STRINGS"},       {SHF_INFO_LINK, "INFO LINK"},
         {SHF_LINK_ORDER, "LINK ORDER"}, {SHF_OS_NONCONFORMING, "OS NONCONF"},
         {SHF_GROUP, "GROUP"},           {SHF_TLS, "TLS"},
-        {SHF_COMPRESSED, "COMPRESSED"}, {SHF_EXCLUDE, "EXCLUDE"}};
+        {SHF_COMPRESSED, "COMPRESSED"}, {SHF_DLS, "DLS"},
+        {SHF_EXCLUDE, "EXCLUDE"}};
 
     uint64_t Flags = S.sh_flags;
     uint64_t UnknownFlags = 0;
@@ -4702,6 +4722,17 @@ static bool checkTLSSections(const typename ELFT::Phdr &Phdr,
     return (Phdr.p_type == ELF::PT_TLS) || (Phdr.p_type == ELF::PT_LOAD) ||
            (Phdr.p_type == ELF::PT_GNU_RELRO);
   }
+
+  if (Sec.sh_flags & ELF::SHF_DLS) {
+    // .dlsbss must only be shown in the PT_DLS segment.
+    if (Sec.sh_type == ELF::SHT_NOBITS)
+      return Phdr.p_type == ELF::PT_DLS;
+
+    // SHF_DLS sections are only shown in PT_DLS or PT_LOAD segments.
+    return (Phdr.p_type == ELF::PT_DLS) || (Phdr.p_type == ELF::PT_LOAD);
+  }
+  if (Phdr.p_type == ELF::PT_DLS)
+    return false;
 
   // PT_TLS must only have SHF_TLS sections.
   return Phdr.p_type != ELF::PT_TLS;
@@ -5028,6 +5059,14 @@ template <class ELFT> void ELFDumper<ELFT>::printDynamicRelocationsHelper() {
     Elf_Relr_Range Relrs =
         this->DynRelrRegion.template getAsArrayRef<Elf_Relr>();
     for (const Elf_Rel &Rel : Obj.decode_relrs(Relrs))
+      printDynamicReloc(Relocation<ELFT>(Rel, IsMips64EL));
+  }
+
+  if (this->DynDlsRelrRegion.Size > 0) {
+    printDynamicRelocHeader(ELF::SHT_REL, "DLS_RELR", this->DynDlsRelrRegion);
+    Elf_Relr_Range Relrs =
+        this->DynDlsRelrRegion.template getAsArrayRef<Elf_Relr>();
+    for (const Elf_Rel &Rel : Obj.decode_relrs(Relrs, /*IsDls=*/true))
       printDynamicReloc(Relocation<ELFT>(Rel, IsMips64EL));
   }
 
@@ -6953,7 +6992,16 @@ void ELFDumper<ELFT>::forEachRelocationDo(
       break;
     }
 
-    for (const Elf_Rel &R : Obj.decode_relrs(*RangeOrErr))
+    bool IsDls = false;
+    if (Sec.sh_type == ELF::SHT_RELR) {
+      if (DtDlsRelrAddr)
+        IsDls = (Sec.sh_addr == *DtDlsRelrAddr);
+      else if (Expected<StringRef> SecName = Obj.getSectionName(Sec))
+        IsDls = (*SecName == ".relr.dls.dyn");
+      else
+        consumeError(SecName.takeError());
+    }
+    for (const Elf_Rel &R : Obj.decode_relrs(*RangeOrErr, IsDls))
       RelRelaFn(Relocation<ELFT>(R, IsMips64EL), RelNdx++, Sec,
                 /*SymTab=*/nullptr);
     break;
@@ -7832,6 +7880,8 @@ void LLVMELFDumper<ELFT>::printSymbolSection(
       return StringRef("Absolute");
     if (Symbol.isCommon())
       return StringRef("Common");
+    if (Symbol.isDls())
+      return StringRef("DLS");
     if (Symbol.isReserved() && Symbol.st_shndx != SHN_XINDEX)
       return StringRef("Reserved");
     return std::nullopt;

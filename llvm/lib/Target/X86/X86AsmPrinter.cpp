@@ -341,6 +341,9 @@ void X86AsmPrinter::PrintSymbolOperand(const MachineOperand &MO,
     MF->getPICBaseSymbol()->print(O, MAI);
     break;
   case X86II::MO_SECREL:    O << "@SECREL32";  break;
+  case X86II::MO_DLS:
+    O << "@DLS";
+    break;
   }
 }
 

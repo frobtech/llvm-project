@@ -705,6 +705,20 @@ static void addRelativeReloc(Ctx &ctx, InputSection &isec, uint64_t offsetInSec,
   bool isAArch64Auth =
       ctx.arg.emachine == EM_AARCH64 && type == R_AARCH64_AUTH_ABS64;
 
+  if (isDlsSymbol(sym) && !oneof<R_GOT, RE_LOONGARCH_GOT>(expr)) {
+    if (ctx.target->dlsRelativeRel == 0) {
+      Err(ctx) << "target does not support R_*_DLS_RELATIVE relocations for "
+                  "symbol: "
+               << &sym;
+      return;
+    }
+    ctx.hasDlsRelativeReloc.store(true, std::memory_order_relaxed);
+    ctx.in.relaDyn->addRelativeReloc<concurrent>(ctx.target->dlsRelativeRel,
+                                                 isec, offsetInSec, sym, addend,
+                                                 type, expr, shard);
+    return;
+  }
+
   // Add a relative relocation. If relrDyn section is enabled, and the
   // relocation offset is guaranteed to be even, add the relocation to
   // the relrDyn section, otherwise add it to the relaDyn section.
@@ -774,9 +788,9 @@ void elf::addGotEntry(Ctx &ctx, Symbol &sym) {
     return;
   }
 
-  // Otherwise, the value is either a link-time constant or the load base
+  // Otherwise, the value is either a link-time constant or the load/DLS base
   // plus a constant.
-  if (!ctx.arg.isPic || isAbsolute(sym))
+  if ((!ctx.arg.isPic && !isDlsSymbol(sym)) || isAbsolute(sym))
     ctx.in.got->addConstant({R_ABS, ctx.target->symbolicRel, off, 0, &sym});
   else
     addRelativeReloc(ctx, *ctx.in.got, off, sym, 0, R_ABS,

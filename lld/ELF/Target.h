@@ -155,6 +155,7 @@ public:
   RelType gotRel = 0;
   RelType pltRel = 0;
   RelType relativeRel = 0;
+  RelType dlsRelativeRel = 0;
   RelType iRelativeRel = 0;
   RelType symbolicRel = 0;
   RelType iRelSymbolicRel = 0;

@@ -772,6 +772,8 @@ struct Ctx : CommonLinkerContext {
   std::atomic<bool> needsTlsLd{false};
   // Deduplicates missing PT_DLS diagnostics across symbol VA lookups.
   std::atomic<bool> reportedMissingDlsPhdr{false};
+  // True if any unpacked R_*_DLS_RELATIVE relocation was added to .rela.dyn.
+  std::atomic<bool> hasDlsRelativeReloc{false};
   // True if all native vtable symbols have corresponding type info symbols
   // during LTO.
   bool ltoAllVtablesHaveTypeInfos = false;

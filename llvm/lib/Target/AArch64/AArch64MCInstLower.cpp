@@ -180,6 +180,18 @@ MCOperand AArch64MCInstLower::lowerSymbolOperandMachO(const MachineOperand &MO,
 
 MCOperand AArch64MCInstLower::lowerSymbolOperandELF(const MachineOperand &MO,
                                                     MCSymbol *Sym) const {
+  if (MO.getTargetFlags() == AArch64II::MO_DLS_GOT_LO12 ||
+      MO.getTargetFlags() == AArch64II::MO_DLS_LO12) {
+    auto Spec = MO.getTargetFlags() == AArch64II::MO_DLS_GOT_LO12
+                    ? AArch64::S_DLS_GOT_LO12
+                    : AArch64::S_DLS_LO12;
+    const MCExpr *Expr = MCSymbolRefExpr::create(Sym, Ctx);
+    if (!MO.isJTI() && !MO.isMBB() && MO.getOffset())
+      Expr = MCBinaryExpr::createAdd(
+          Expr, MCConstantExpr::create(MO.getOffset(), Ctx), Ctx);
+    return MCOperand::createExpr(MCSpecifierExpr::create(Expr, Spec, Ctx));
+  }
+
   uint32_t RefFlags = 0;
 
   if (MO.getTargetFlags() & AArch64II::MO_GOT) {

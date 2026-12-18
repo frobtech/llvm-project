@@ -28,8 +28,11 @@
 @__start_my_mut = external hidden global i8
 
 ; CHECK-LABEL: get_mut:
-; CHECK:       adrp x8, :got:mut
-; CHECK-NEXT:  ldr x8, [x8, :got_lo12:mut]
+; CHECK:       .Ldls_got_page[[MP:[0-9_]+]]:
+; CHECK-NEXT:  adrp x8, :got:mut
+; CHECK-NEXT:  .Ldls_got_load[[ML:[0-9_]+]]:
+; CHECK-NEXT:  ldr x8, [x8, :dls_got_lo12:.Ldls_got_page[[MP]]]
+; CHECK-NEXT:  ldr w0, [x8, :dls_lo12:.Ldls_got_load[[ML]]]
 define i32 @get_mut() {
   %v = load i32, ptr @mut, align 4
   ret i32 %v
@@ -139,8 +142,11 @@ define i32 @get_ext_sys() {
 }
 
 ; CHECK-LABEL: get_start:
-; CHECK:       adrp x0, :got:__start_my_mut
-; CHECK-NEXT:  ldr x0, [x0, :got_lo12:__start_my_mut]
+; CHECK:       .Ldls_got_page[[SP:[0-9_]+]]:
+; CHECK-NEXT:  adrp x0, :got:__start_my_mut
+; CHECK-NEXT:  .Ldls_got_load[[SL:[0-9_]+]]:
+; CHECK-NEXT:  ldr x0, [x0, :dls_got_lo12:.Ldls_got_page[[SP]]]
+; CHECK-NEXT:  add x0, x0, :dls_lo12:.Ldls_got_load[[SL]]
 define ptr @get_start() {
   ret ptr @__start_my_mut
 }

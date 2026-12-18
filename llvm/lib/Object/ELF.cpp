@@ -268,6 +268,14 @@ uint32_t llvm::object::getELFRelativeRelocationType(uint32_t Machine) {
   return 0;
 }
 
+uint32_t llvm::object::getELFDlsRelativeRelocationType(uint32_t Machine) {
+  switch (Machine) {
+  default:
+    break;
+  }
+  return 0;
+}
+
 StringRef llvm::object::getELFSectionTypeName(uint32_t Machine, unsigned Type) {
   switch (Machine) {
   case ELF::EM_ARM:
@@ -364,7 +372,7 @@ StringRef llvm::object::getELFSectionTypeName(uint32_t Machine, unsigned Type) {
 
 template <class ELFT>
 std::vector<typename ELFT::Rel>
-ELFFile<ELFT>::decode_relrs(Elf_Relr_Range relrs) const {
+ELFFile<ELFT>::decode_relrs(Elf_Relr_Range relrs, bool IsDls) const {
   // This function decodes the contents of an SHT_RELR packed relocation
   // section.
   //
@@ -397,7 +405,9 @@ ELFFile<ELFT>::decode_relrs(Elf_Relr_Range relrs) const {
 
   Elf_Rel Rel;
   Rel.r_info = 0;
-  Rel.setType(getRelativeRelocationType(), false);
+  Rel.setType(IsDls ? getDlsRelativeRelocationType()
+                    : getRelativeRelocationType(),
+              false);
   std::vector<Elf_Rel> Relocs;
 
   // Word type: uint32_t for Elf32, and uint64_t for Elf64.

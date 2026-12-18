@@ -985,6 +985,7 @@ enum {
   SHN_HIOS = 0xff3f,      // Highest operating system-specific index
   SHN_ABS = 0xfff1,       // Symbol has absolute value; does not need relocation
   SHN_COMMON = 0xfff2,    // FORTRAN COMMON or C external global variables
+  SHN_DLS = 0xfff3,       // Symbol is defined relative to PT_DLS
   SHN_XINDEX = 0xffff,    // Mark that the index is >= SHN_LORESERVE
   SHN_HIRESERVE = 0xffff  // Highest reserved index
 };
@@ -1123,6 +1124,10 @@ enum : unsigned {
 
   // Identifies a section containing compressed data.
   SHF_COMPRESSED = 0x800U,
+
+  // This section holds Dynamically Linked Storage (DLS). The value is
+  // provisional (see https://github.com/frobtech/gabi/compare/relro...dls).
+  SHF_DLS = 0x4000U,
 
   // This section should not be garbage collected by the linker.
   SHF_GNU_RETAIN = 0x200000,
@@ -1420,6 +1425,7 @@ enum {
   PT_SHLIB = 5,           // Reserved.
   PT_PHDR = 6,            // The program header table itself.
   PT_TLS = 7,             // The thread-local storage template.
+  PT_DLS = 8,             // The dynamically linked storage template.
   PT_LOOS = 0x60000000,   // Lowest operating system-specific pt entry type.
   PT_HIOS = 0x6fffffff,   // Highest operating system-specific pt entry type.
   PT_LOPROC = 0x70000000, // Lowest processor-specific program hdr entry type.

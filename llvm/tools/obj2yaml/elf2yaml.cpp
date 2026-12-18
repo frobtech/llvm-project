@@ -442,6 +442,19 @@ static bool isInSegment(const ELFYAML::Section &Sec,
   if (Sec.Type == ELF::SHT_NULL)
     return false;
 
+  if (Phdr.p_type == ELF::PT_DLS) {
+    if (!(SHdr.sh_flags & ELF::SHF_DLS))
+      return false;
+    if (Phdr.p_filesz == 0 &&
+        (Sec.Type == ELF::SHT_NOBITS || SHdr.sh_size == 0) &&
+        SHdr.sh_offset >= Phdr.p_offset)
+      return SHdr.sh_size <= Phdr.p_memsz;
+  } else if ((SHdr.sh_flags & ELF::SHF_DLS) != 0 &&
+             Sec.Type == ELF::SHT_NOBITS) {
+    // .dlsbss only belongs to PT_DLS, never PT_LOAD or PT_GNU_RELRO.
+    return false;
+  }
+
   // A section is within a segment when its location in a file is within the
   // [p_offset, p_offset + p_filesz] region.
   bool FileOffsetsMatch =
@@ -502,6 +515,29 @@ ELFDumper<ELFT>::dumpProgramHeaders(
         PH.LastSec = S.Name;
         PH.Chunks.push_back(C.get());
       }
+    }
+
+    if (Phdr.p_type == ELF::PT_DLS) {
+      uint64_t DefaultFileSize = 0;
+      uint64_t MemEnd = Phdr.p_offset;
+      if (!PH.Chunks.empty()) {
+        const auto &LastSec =
+            Sections[cast<ELFYAML::Section>(PH.Chunks.back())->OriginalSecNdx];
+        DefaultFileSize = LastSec.sh_offset - Phdr.p_offset;
+        if (LastSec.sh_type != ELF::SHT_NOBITS)
+          DefaultFileSize += LastSec.sh_size;
+        for (const ELFYAML::Chunk *C : PH.Chunks) {
+          const auto &SecHdr =
+              Sections[cast<ELFYAML::Section>(C)->OriginalSecNdx];
+          MemEnd =
+              std::max<uint64_t>(MemEnd, SecHdr.sh_offset + SecHdr.sh_size);
+        }
+      }
+      uint64_t DefaultMemSize = MemEnd - Phdr.p_offset;
+      if (Phdr.p_filesz != DefaultFileSize)
+        PH.FileSize = static_cast<llvm::yaml::Hex64>(Phdr.p_filesz);
+      if (Phdr.p_memsz != DefaultMemSize)
+        PH.MemSize = static_cast<llvm::yaml::Hex64>(Phdr.p_memsz);
     }
 
     Ret.push_back(PH);

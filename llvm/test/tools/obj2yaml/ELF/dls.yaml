@@ -1,0 +1,147 @@
+## Test yaml2obj and obj2yaml round-tripping of generic ELF Dynamically Linked
+## Storage (DLS) constructs: SHF_DLS, PT_DLS, SHN_DLS, DT_DLS_RELR, and
+## DT_DLS_RELRSZ, including .dlsbss-only PT_DLS segments.
+
+# RUN: yaml2obj %s --docnum=1 -o %t.o
+# RUN: obj2yaml %t.o -o %t.yaml
+# RUN: FileCheck %s --input-file=%t.yaml --check-prefix=YAML
+# RUN: yaml2obj %t.yaml -o %t.rt
+# RUN: obj2yaml %t.rt | FileCheck %s --check-prefix=YAML
+
+# RUN: yaml2obj %s --docnum=2 -o %t.bss
+# RUN: obj2yaml %t.bss -o %t.bss.yaml
+# RUN: FileCheck %s --input-file=%t.bss.yaml --check-prefix=BSS
+# RUN: yaml2obj %t.bss.yaml -o %t.bss.rt
+# RUN: obj2yaml %t.bss.rt | FileCheck %s --check-prefix=BSS
+
+# YAML:      - Type:            PT_DLS
+# YAML-NEXT:   Flags:           [ PF_R ]
+# YAML-NEXT:   FirstSec:        .dlsdata
+# YAML-NEXT:   LastSec:         .dlsbss
+# YAML-NEXT:   VAddr:           0x1030
+# YAML-NEXT:   Align:           0x10
+# YAML-NEXT:   FileSize:        0x4
+# YAML-NEXT:   MemSize:         0x20
+# YAML:      - Name:            .dlsdata
+# YAML-NEXT:   Type:            SHT_PROGBITS
+# YAML-NEXT:   Flags:           [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+# YAML:      - Name:            .dlsbss
+# YAML-NEXT:   Type:            SHT_NOBITS
+# YAML-NEXT:   Flags:           [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+# YAML:      - Tag:             DT_DLS_RELR
+# YAML-NEXT:   Value:           0x1010
+# YAML-NEXT: - Tag:             DT_DLS_RELRSZ
+# YAML-NEXT:   Value:           0x8
+# YAML:      - Name:            g_dls
+# YAML-NEXT:   Type:            STT_OBJECT
+# YAML-NEXT:   Index:           SHN_DLS
+# YAML-NEXT:   Binding:         STB_GLOBAL
+# YAML-NEXT:   Value:           0x10
+# YAML-NEXT:   Size:            0x8
+
+# BSS:      - Type:            PT_DLS
+# BSS-NEXT:   Flags:           [ PF_R ]
+# BSS-NEXT:   FirstSec:        .dlsbss
+# BSS-NEXT:   LastSec:         .dlsbss
+# BSS-NEXT:   Align:           0x8
+# BSS-NEXT:   FileSize:        0x0
+# BSS-NEXT:   MemSize:         0x10
+# BSS:      - Name:            .dlsbss
+# BSS-NEXT:   Type:            SHT_NOBITS
+# BSS-NEXT:   Flags:           [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .text
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_ALLOC, SHF_EXECINSTR ]
+    Address:      0x1000
+    Content:      "C3909090909090909090909090909090"
+    AddressAlign: 16
+  - Name:         .relr.dls.dyn
+    Type:         SHT_RELR
+    Flags:        [ SHF_ALLOC ]
+    Address:      0x1010
+    AddressAlign: 8
+    Entries:      [ 0x2008 ]
+  - Name:         .dlsdata
+    Type:         SHT_PROGBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1030
+    Size:         4
+    AddressAlign: 4
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x1040
+    Offset:       0xE4
+    Size:         16
+    AddressAlign: 16
+  - Name:         .dynamic
+    Type:         SHT_DYNAMIC
+    Flags:        [ SHF_WRITE, SHF_ALLOC ]
+    Address:      0x2010
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1010
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+Symbols:
+  - Name:    l_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x0
+    Size:    4
+    Binding: STB_LOCAL
+  - Name:    g_dls
+    Type:    STT_OBJECT
+    Index:   SHN_DLS
+    Value:   0x10
+    Size:    8
+    Binding: STB_GLOBAL
+ProgramHeaders:
+  - Type:     PT_LOAD
+    Flags:    [ PF_R, PF_X ]
+    VAddr:    0x1000
+    FirstSec: .text
+    LastSec:  .dlsdata
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    VAddr:    0x1030
+    FileSize: 4
+    MemSize:  32
+    Align:    16
+    FirstSec: .dlsdata
+    LastSec:  .dlsbss
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:         .dlsbss
+    Type:         SHT_NOBITS
+    Flags:        [ SHF_WRITE, SHF_ALLOC, SHF_DLS ]
+    Address:      0x2000
+    Size:         16
+    AddressAlign: 8
+ProgramHeaders:
+  - Type:     PT_DLS
+    Flags:    [ PF_R ]
+    Offset:   0x0
+    VAddr:    0x0
+    PAddr:    0x0
+    FileSize: 0x0
+    MemSize:  0x10
+    Align:    0x8
+    FirstSec: .dlsbss
+    LastSec:  .dlsbss

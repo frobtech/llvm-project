@@ -129,6 +129,8 @@ public:
                 std::vector<PGOAnalysisMap> *PGOAnalyses = nullptr) const;
 
   StringRef getCrelDecodeProblem(SectionRef Sec) const;
+
+  virtual bool isDlsSymbol(DataRefImpl Sym) const { return false; }
 };
 
 class ELFSectionRef : public SectionRef {
@@ -479,6 +481,8 @@ public:
 
   bool is64Bit() const override { return getBytesInAddress() == 8; }
 
+  bool isDlsSymbol(DataRefImpl Sym) const override;
+
   elf_symbol_iterator dynamic_symbol_begin() const;
   elf_symbol_iterator dynamic_symbol_end() const;
 
@@ -604,7 +608,8 @@ uint64_t ELFObjectFile<ELFT>::getSymbolValueImpl(DataRefImpl Symb) const {
     report_fatal_error(SymOrErr.takeError());
 
   uint64_t Ret = (*SymOrErr)->st_value;
-  if ((*SymOrErr)->st_shndx == ELF::SHN_ABS)
+  if ((*SymOrErr)->st_shndx == ELF::SHN_ABS ||
+      (*SymOrErr)->st_shndx == ELF::SHN_DLS)
     return Ret;
 
   const Elf_Ehdr &Header = EF.getHeader();
@@ -633,6 +638,7 @@ ELFObjectFile<ELFT>::getSymbolAddress(DataRefImpl Symb) const {
   case ELF::SHN_COMMON:
   case ELF::SHN_UNDEF:
   case ELF::SHN_ABS:
+  case ELF::SHN_DLS:
     return Result;
   }
 
@@ -1519,6 +1525,16 @@ StringRef ELFObjectFile<ELFT>::getCrelDecodeProblem(DataRefImpl Sec) const {
   if (I < CrelDecodeProblems.size())
     return CrelDecodeProblems[I];
   return "";
+}
+
+template <class ELFT>
+bool ELFObjectFile<ELFT>::isDlsSymbol(DataRefImpl Sym) const {
+  Expected<const Elf_Sym *> SymOrErr = getSymbol(Sym);
+  if (!SymOrErr) {
+    consumeError(SymOrErr.takeError());
+    return false;
+  }
+  return (*SymOrErr)->st_shndx == ELF::SHN_DLS;
 }
 
 } // end namespace object

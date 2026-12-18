@@ -1,0 +1,119 @@
+## Check R_X86_64_DLS_RELATIVE (52), R_386_DLS_RELATIVE (44), and DT_DLS_RELR
+## decoding in llvm-readelf / llvm-readobj.
+
+# RUN: split-file %s %t
+
+# RUN: yaml2obj %t/x86_64.yaml -o %t/x86_64.so
+# RUN: llvm-readelf -r %t/x86_64.so | FileCheck %s --check-prefix=X64
+# RUN: llvm-readobj -r %t/x86_64.so | FileCheck %s --check-prefix=X64-LLVM
+
+# X64:      Relocation section '.rela.dyn' at offset {{.*}} contains 1 entries:
+# X64:      0000000000002000  0000000000000034 R_X86_64_DLS_RELATIVE     8
+
+# X64-LLVM:      Section ({{[0-9]+}}) .rela.dyn {
+# X64-LLVM-NEXT:   0x2000 R_X86_64_DLS_RELATIVE - 0x8
+# X64-LLVM-NEXT: }
+# X64-LLVM-NEXT: Section ({{[0-9]+}}) .relr.dls.dyn {
+# X64-LLVM-NEXT:   0x2008 R_X86_64_DLS_RELATIVE -
+# X64-LLVM-NEXT: }
+
+# RUN: yaml2obj %t/i386.yaml -o %t/i386.so
+# RUN: llvm-readelf -r %t/i386.so | FileCheck %s --check-prefix=I386
+# RUN: llvm-readobj -r %t/i386.so | FileCheck %s --check-prefix=I386-LLVM
+
+# I386:      Relocation section '.rel.dyn' at offset {{.*}} contains 1 entries:
+# I386:      00002000  0000002c R_386_DLS_RELATIVE
+
+# I386-LLVM:      Section ({{[0-9]+}}) .rel.dyn {
+# I386-LLVM-NEXT:   0x2000 R_386_DLS_RELATIVE -
+# I386-LLVM-NEXT: }
+# I386-LLVM-NEXT: Section ({{[0-9]+}}) .relr.dls.dyn {
+# I386-LLVM-NEXT:   0x2004 R_386_DLS_RELATIVE -
+# I386-LLVM-NEXT: }
+
+#--- x86_64.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_X86_64
+Sections:
+  - Name:  .rela.dyn
+    Type:  SHT_RELA
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1000
+    Relocations:
+      - Offset: 0x2000
+        Type:   R_X86_64_DLS_RELATIVE
+        Addend: 0x8
+  - Name:  .relr.dls.dyn
+    Type:  SHT_RELR
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1018
+    Entries: [ 0x0000000000002008 ]
+  - Name:  .dynamic
+    Type:  SHT_DYNAMIC
+    Flags: [ SHF_ALLOC, SHF_WRITE ]
+    Address: 0x1020
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1018
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+ProgramHeaders:
+  - Type:  PT_LOAD
+    Flags: [ PF_R ]
+    VAddr: 0x1000
+    FirstSec: .rela.dyn
+    LastSec:  .dynamic
+  - Type:  PT_DYNAMIC
+    Flags: [ PF_R, PF_W ]
+    VAddr: 0x1020
+    FirstSec: .dynamic
+    LastSec:  .dynamic
+
+#--- i386.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS32
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_386
+Sections:
+  - Name:  .rel.dyn
+    Type:  SHT_REL
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1000
+    Relocations:
+      - Offset: 0x2000
+        Type:   R_386_DLS_RELATIVE
+  - Name:  .relr.dls.dyn
+    Type:  SHT_RELR
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1008
+    Entries: [ 0x00002004 ]
+  - Name:  .dynamic
+    Type:  SHT_DYNAMIC
+    Flags: [ SHF_ALLOC, SHF_WRITE ]
+    Address: 0x1010
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1008
+      - Tag:   DT_DLS_RELRSZ
+        Value: 4
+      - Tag:   DT_NULL
+        Value: 0
+ProgramHeaders:
+  - Type:  PT_LOAD
+    Flags: [ PF_R ]
+    VAddr: 0x1000
+    FirstSec: .rel.dyn
+    LastSec:  .dynamic
+  - Type:  PT_DYNAMIC
+    Flags: [ PF_R, PF_W ]
+    VAddr: 0x1010
+    FirstSec: .dynamic
+    LastSec:  .dynamic

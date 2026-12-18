@@ -140,6 +140,17 @@ static uint64_t getSymVA(Ctx &ctx, const Symbol &sym, int64_t addend) {
       }
       return va - ctx.tlsPhdr->firstSec->addr;
     }
+    if (isDlsSymbol(d) && !ctx.arg.relocatable) {
+      if (!ctx.dlsPhdr || !ctx.dlsPhdr->firstSec) {
+        if (!ctx.reportedMissingDlsPhdr.exchange(true,
+                                                 std::memory_order_relaxed))
+          Err(ctx) << d.file
+                   << " has an SHF_DLS symbol but doesn't have a PT_DLS "
+                      "segment";
+        return 0;
+      }
+      return va - ctx.dlsPhdr->firstSec->addr;
+    }
     return va;
   }
   case Symbol::SharedKind:
@@ -157,6 +168,17 @@ static uint64_t getSymVA(Ctx &ctx, const Symbol &sym, int64_t addend) {
 
 uint64_t Symbol::getVA(Ctx &ctx, int64_t addend) const {
   return getSymVA(ctx, *this, addend) + addend;
+}
+
+bool elf::isDlsSymbol(const Symbol &sym) {
+  auto *d = dyn_cast<Defined>(&sym);
+  if (!d || !d->section)
+    return false;
+  if (d->section->flags & SHF_DLS)
+    return true;
+  if (d->section->kind() == InputSection::Anchor)
+    return d->section->parent && (d->section->parent->flags & SHF_DLS);
+  return false;
 }
 
 uint64_t Symbol::getGotVA(Ctx &ctx) const {

@@ -1309,6 +1309,37 @@ InputSection *ObjFile::createInputSection(uint32_t idx, const Elf_Shdr &sec,
   if (name == ".eh_frame" && !ctx.arg.relocatable)
     return makeThreadLocal<EhInputSection>(*this, sec, name);
 
+  if (sec.sh_flags & SHF_DLS) {
+    if ((sec.sh_flags & (SHF_EXECINSTR | SHF_TLS | SHF_MERGE)) ||
+        (sec.sh_flags & (SHF_ALLOC | SHF_WRITE)) != (SHF_ALLOC | SHF_WRITE) ||
+        is_contained({SHT_INIT_ARRAY, SHT_FINI_ARRAY, SHT_PREINIT_ARRAY},
+                     sec.sh_type))
+      Err(ctx) << this << ": invalid section flags or type for SHF_DLS section "
+               << name;
+    if (!ctx.arg.zDls && !ctx.arg.relocatable) {
+      Elf_Shdr patchedSec = sec;
+      patchedSec.sh_flags =
+          patchedSec.sh_flags &
+          ~typename decltype(patchedSec.sh_flags)::value_type(SHF_DLS);
+      if (name == ".dlsdata")
+        name = ".data";
+      else if (name.starts_with(".dlsdata.")) {
+        char *buf = makeThreadLocalN<char>(name.size() - 3);
+        memcpy(buf, ".data", 5);
+        memcpy(buf + 5, name.data() + 8, name.size() - 8);
+        name = StringRef(buf, name.size() - 3);
+      } else if (name == ".dlsbss")
+        name = ".bss";
+      else if (name.starts_with(".dlsbss.")) {
+        char *buf = makeThreadLocalN<char>(name.size() - 3);
+        memcpy(buf, ".bss", 4);
+        memcpy(buf + 4, name.data() + 7, name.size() - 7);
+        name = StringRef(buf, name.size() - 3);
+      }
+      return makeThreadLocal<InputSection>(*this, patchedSec, name);
+    }
+  }
+
   if ((sec.sh_flags & SHF_MERGE) && shouldMerge(sec, name))
     return makeThreadLocal<MergeInputSection>(*this, sec, name);
   return makeThreadLocal<InputSection>(*this, sec, name);
@@ -1460,7 +1491,10 @@ void ObjFile::initSectionsAndLocalSyms() {
     uint32_t secIdx = eSym.st_shndx;
     if (LLVM_UNLIKELY(secIdx == SHN_XINDEX))
       secIdx = check(getExtendedSymbolTableIndex<ELF64LE>(eSym, i, shndxTable));
-    else if (secIdx >= SHN_LORESERVE)
+    else if (LLVM_UNLIKELY(secIdx == SHN_DLS)) {
+      Err(ctx) << this << ": SHN_DLS is not allowed in relocatable object";
+      secIdx = 0;
+    } else if (secIdx >= SHN_LORESERVE)
       secIdx = 0;
     if (LLVM_UNLIKELY(secIdx >= sections.size())) {
       Err(ctx) << this << ": invalid section index: " << secIdx;
@@ -1524,6 +1558,10 @@ void ObjFile::postParse() {
     if (!sym.isDefined() || secIdx == SHN_UNDEF)
       continue;
     if (LLVM_UNLIKELY(secIdx >= SHN_LORESERVE)) {
+      if (secIdx == SHN_DLS) {
+        Err(ctx) << this << ": SHN_DLS is not allowed in relocatable object";
+        continue;
+      }
       if (secIdx == SHN_COMMON)
         continue;
       if (secIdx == SHN_XINDEX)
@@ -1658,12 +1696,16 @@ void SharedFile::parseGnuAndFeatures(const ELFFile<ELFT> &obj) {
 // DSO symbol to point to .bss due to copy relocation, we need to keep
 // the original alignment requirements. We infer it in this function.
 static uint64_t getAlignment(ArrayRef<ELF64LE::Shdr> sections,
-                             const ELF64LE::Sym &sym) {
+                             uint64_t dlsAlign, const ELF64LE::Sym &sym) {
   uint64_t ret = UINT64_MAX;
   if (sym.st_value)
     ret = 1ULL << llvm::countr_zero((uint64_t)sym.st_value);
-  if (0 < sym.st_shndx && sym.st_shndx < sections.size())
+  if (sym.st_shndx == SHN_DLS) {
+    if (dlsAlign != 0)
+      ret = std::min<uint64_t>(ret, dlsAlign);
+  } else if (0 < sym.st_shndx && sym.st_shndx < sections.size()) {
     ret = std::min<uint64_t>(ret, sections[sym.st_shndx].sh_addralign);
+  }
   return (ret > UINT32_MAX) ? 0 : ret;
 }
 
@@ -1789,6 +1831,7 @@ void SharedFile::addSymbols(ArrayRef<uint16_t> versyms,
   // fixed buffer for computing the versions name (foo@ver) can save a
   // lot of allocations.
   SmallString<0> versionedNameBuffer;
+  std::optional<uint64_t> dlsAlign;
 
   // Add symbols to the symbol table.
   ArrayRef<ELF64LE::Sym> syms = getGlobalELFSyms();
@@ -1844,11 +1887,23 @@ void SharedFile::addSymbols(ArrayRef<uint16_t> versyms,
       continue;
     }
 
-    uint32_t alignment = getAlignment(getELFShdrs(), sym);
+    bool isDls = sym.st_shndx == SHN_DLS;
+    if (isDls && !dlsAlign) {
+      dlsAlign = 0;
+      invokeOnKind(*this, [&](auto e) {
+        for (const auto &p :
+             CHECK2(this->getObj<decltype(e)>().program_headers(), this))
+          if (p.p_type == PT_DLS) {
+            dlsAlign = std::max<uint64_t>(p.p_align, 1);
+            break;
+          }
+      });
+    }
+    uint32_t alignment = getAlignment(getELFShdrs(), dlsAlign.value_or(0), sym);
     if (ver == idx) {
-      auto *s = ctx.symtab->addSymbol(
-          SharedSymbol{*this, name, sym.getBinding(), sym.st_other,
-                       sym.getType(), sym.st_value, sym.st_size, alignment});
+      auto *s = ctx.symtab->addSymbol(SharedSymbol{
+          *this, name, sym.getBinding(), sym.st_other, sym.getType(),
+          sym.st_value, sym.st_size, alignment, isDls});
       s->dsoDefined = true;
       if (s->file == this)
         s->versionId = ver;
@@ -1862,9 +1917,9 @@ void SharedFile::addSymbols(ArrayRef<uint16_t> versyms,
     StringRef verName = stringTable.data() + verdefs[idx].name;
     versionedNameBuffer.clear();
     name = (name + "@" + verName).toStringRef(versionedNameBuffer);
-    auto *s = ctx.symtab->addSymbol(
-        SharedSymbol{*this, ss.save(name), sym.getBinding(), sym.st_other,
-                     sym.getType(), sym.st_value, sym.st_size, alignment});
+    auto *s = ctx.symtab->addSymbol(SharedSymbol{
+        *this, ss.save(name), sym.getBinding(), sym.st_other, sym.getType(),
+        sym.st_value, sym.st_size, alignment, isDls});
     s->dsoDefined = true;
     if (s->file == this)
       s->versionId = idx;

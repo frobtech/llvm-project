@@ -966,6 +966,9 @@ uint64_t InputSection::getRelocTargetVA(Ctx &ctx, const Relocation &r,
         dest = r.sym->getVA(ctx, a);
     } else {
       dest = r.sym->getVA(ctx, a);
+      if ((flags & SHF_DLS) && !ctx.arg.relocatable && isDlsSymbol(*r.sym) &&
+          ctx.dlsPhdr && ctx.dlsPhdr->firstSec)
+        p -= ctx.dlsPhdr->firstSec->addr;
     }
     return dest - p;
   }

@@ -157,6 +157,11 @@ static bool isEligible(InputSection *s) {
   if (!s->isLive() || s->keepUnique || !(s->flags & SHF_ALLOC))
     return false;
 
+  // Dynamically Linked Storage sections represent distinct mutable arena
+  // allocations.
+  if (s->flags & SHF_DLS)
+    return false;
+
   // Don't merge writable sections. .data.rel.ro sections are marked as writable
   // but are semantically read-only.
   if ((s->flags & SHF_WRITE) && s->name != ".data.rel.ro" &&

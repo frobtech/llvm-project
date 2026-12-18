@@ -201,6 +201,9 @@ static RelExpr fromPlt(RelExpr expr) {
 template <class ELFT> static bool isReadOnly(SharedSymbol &ss) {
   using Elf_Phdr = typename ELFT::Phdr;
 
+  if (ss.isDls)
+    return false;
+
   // Determine if the symbol is read-only by scanning the DSO's program headers.
   const auto &file = cast<SharedFile>(*ss.file);
   for (const Elf_Phdr &phdr :
@@ -223,7 +226,8 @@ static SmallPtrSet<SharedSymbol *, 4> getSymbolsAt(Ctx &ctx, SharedSymbol &ss) {
   SmallPtrSet<SharedSymbol *, 4> ret;
   for (const auto &s : file.getGlobalELFSyms()) {
     if (s.st_shndx == SHN_UNDEF || s.st_shndx == SHN_ABS ||
-        s.getType() == STT_TLS || s.st_value != ss.value)
+        (s.st_shndx == SHN_DLS) != ss.isDls || s.getType() == STT_TLS ||
+        s.st_value != ss.value)
       continue;
     StringRef name = check(s.getName(file.getStringTable()));
     Symbol *sym = ctx.symtab->find(name);
@@ -847,13 +851,41 @@ bool RelocScan::isStaticLinkTimeConstant(RelExpr e, RelType type,
             R_GOTPLTONLY_PC, R_PLT_PC, R_PLT_GOTREL, R_PLT_GOTPLT,
             R_GOTPLT_GOTREL, R_GOTPLT_PC, RE_PPC32_PLTREL, RE_PPC64_CALL_PLT,
             RE_RISCV_ADD, RE_AARCH64_GOT_PAGE, RE_LOONGARCH_PLT_PAGE_PC,
-            RE_LOONGARCH_GOT, RE_LOONGARCH_GOT_PAGE_PC>(e))
+            RE_LOONGARCH_GOT, RE_LOONGARCH_GOT_PAGE_PC>(e)) {
+    if (isDlsSymbol(sym) &&
+        oneof<R_PLT_PC, R_PLT_GOTREL, R_PLT_GOTPLT, R_GOTPLT_GOTREL,
+              RE_PPC32_PLTREL, RE_PPC64_CALL_PLT, RE_LOONGARCH_PLT_PAGE_PC,
+              RE_MIPS_GOTREL>(e)) {
+      auto diag = Err(ctx);
+      diag << "relocation " << type << " cannot refer to DLS symbol: " << &sym;
+      printLocation(diag, *sec, sym, relOff);
+    }
+    // The place that a relocation in a DLS section applies to is not at a
+    // fixed offset from the GOT or the PLT.
+    if ((sec->flags & SHF_DLS) &&
+        oneof<RE_MIPS_GOT_GP_PC, RE_AARCH64_GOT_PAGE_PC, R_GOT_PC, R_GOTONLY_PC,
+              R_GOTPLTONLY_PC, R_PLT_PC, R_GOTPLT_PC, RE_PPC32_PLTREL,
+              RE_PPC64_CALL_PLT, RE_LOONGARCH_PLT_PAGE_PC,
+              RE_LOONGARCH_GOT_PAGE_PC>(e)) {
+      auto diag = Err(ctx);
+      diag << "PC-relative relocation " << type
+           << " in DLS section cannot refer to the GOT or PLT";
+      printLocation(diag, *sec, sym, relOff);
+    }
     return true;
+  }
 
   // These never do, except if the entire file is position dependent or if
   // only the low bits are used.
-  if (e == R_GOT || e == R_PLT)
+  if (e == R_GOT || e == R_PLT) {
+    if (e == R_PLT && isDlsSymbol(sym)) {
+      auto diag = Err(ctx);
+      diag << "relocation " << type << " cannot refer to DLS symbol: " << &sym;
+      printLocation(diag, *sec, sym, relOff);
+      return true;
+    }
     return ctx.target->usesOnlyLowPageBits(type) || !ctx.arg.isPic;
+  }
   // R_AARCH64_AUTH_ABS64 requires a dynamic relocation unless the symbol is
   // non-preemptible and undefined.
   if (e == RE_AARCH64_AUTH && (!sym.isUndefined() || sym.isPreemptible))
@@ -862,6 +894,14 @@ bool RelocScan::isStaticLinkTimeConstant(RelExpr e, RelType type,
   if (type == ctx.target->iRelSymbolicRel)
     return false;
 
+  if (isDlsSymbol(sym) && !(sec->flags & SHF_DLS) &&
+      (isRelExpr(e) || ctx.target->usesOnlyLowPageBits(type))) {
+    auto diag = Err(ctx);
+    diag << "relocation " << type << " cannot refer to DLS symbol: " << &sym;
+    printLocation(diag, *sec, sym, relOff);
+    return true;
+  }
+
   // The behavior of an undefined weak reference is implementation defined.
   // (We treat undefined non-weak the same as undefined weak.) For static
   // -no-pie linking, dynamic relocations are generally avoided (except
@@ -869,6 +909,32 @@ bool RelocScan::isStaticLinkTimeConstant(RelExpr e, RelType type,
   // undefs default. Dynamic -no-pie linking and -pie allow flexibility.
   if (sym.isPreemptible)
     return sym.isUndefined() && !ctx.arg.isPic;
+
+  if (isDlsSymbol(sym) || (sec->flags & SHF_DLS)) {
+    if (oneof<R_SIZE, RE_RISCV_LEB128>(e))
+      return true;
+    if (isDlsSymbol(sym)) {
+      if ((sec->flags & SHF_DLS) && e == R_PC)
+        return true;
+      if (!isRelExpr(e) && !ctx.target->usesOnlyLowPageBits(type))
+        return false;
+      auto diag = Err(ctx);
+      diag << "relocation " << type << " cannot refer to DLS symbol: " << &sym;
+      printLocation(diag, *sec, sym, relOff);
+      return true;
+    }
+    if (isRelExpr(e)) {
+      auto diag = Err(ctx);
+      diag << "PC-relative relocation " << type
+           << " in DLS section cannot refer to non-DLS ";
+      if (sym.getName().empty())
+        diag << "local symbol";
+      else
+        diag << "symbol: " << &sym;
+      printLocation(diag, *sec, sym, relOff);
+      return true;
+    }
+  }
   if (!ctx.arg.isPic)
     return true;
 
@@ -918,7 +984,7 @@ void RelocScan::process(RelExpr expr, RelType type, uint64_t offset,
   if (!sym.isPreemptible && !isIfunc) {
     if (expr != R_GOT_PC) {
       expr = fromPlt(expr);
-    } else if (!isAbsoluteOrTls(sym)) {
+    } else if (!isAbsoluteOrTls(sym) && !isDlsSymbol(sym)) {
       expr = ctx.target->adjustGotPcExpr(type, addend,
                                          sec->content().data() + offset);
       // If the target adjusted the expression to an optimizable form, we may
@@ -968,6 +1034,14 @@ void RelocScan::processAux(RelExpr expr, RelType type, uint64_t offset,
                            Symbol &sym, int64_t addend) const {
   const bool isIfunc = sym.isGnuIFunc();
 
+  if ((sec->flags & SHF_DLS) && sec->type == SHT_NOBITS && expr != R_NONE) {
+    auto diag = Err(ctx);
+    diag << "relocation " << type << " cannot be used in NOBITS DLS section "
+         << sec->name;
+    printLocation(diag, *sec, sym, offset);
+    return;
+  }
+
   // If the relocation is known to be a link-time constant, we know no dynamic
   // relocation will be created, pass the control to relocateAlloc() or
   // relocateNonAlloc() to resolve it.
@@ -981,7 +1055,7 @@ void RelocScan::processAux(RelExpr expr, RelType type, uint64_t offset,
   //
   // For MIPS, we don't implement GNU ld's DW_EH_PE_absptr to DW_EH_PE_pcrel
   // conversion. We still emit a dynamic relocation.
-  bool canWrite = (sec->flags & SHF_WRITE) ||
+  bool canWrite = (sec->flags & (SHF_WRITE | SHF_DLS)) ||
                   !(ctx.arg.zText ||
                     (isa<EhInputSection>(sec) && ctx.arg.emachine != EM_MIPS));
   if (canWrite) {

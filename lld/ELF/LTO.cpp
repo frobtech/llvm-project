@@ -296,6 +296,16 @@ void BitcodeCompiler::add(BitcodeFile &f) {
         // no File defined.
         !(dr->section == nullptr &&
           (sym->file->isInternal() || sym->file->isElf()));
+    // Under -z dls, a DLS symbol is not at a fixed offset from the code, so
+    // LTO modules must not treat it as dso_local. That goes for a symbol in
+    // an SHF_DLS section, and for a variable defined in a bitcode file, which
+    // may be placed in an SHF_DLS section when it is compiled. A relocatable
+    // link preserves SHF_DLS for a later link that may use -z dls, so it does
+    // the same.
+    if ((ctx.arg.zDls || ctx.arg.relocatable) && dr &&
+        (isDlsSymbol(*dr) || (sym->file->kind() == InputFile::BitcodeKind &&
+                              !objSym.isExecutable() && !objSym.isTLS())))
+      r.FinalDefinitionInLinkageUnit = false;
 
     if (r.Prevailing)
       Undefined(ctx.internalFile, StringRef(), STB_GLOBAL, STV_DEFAULT,

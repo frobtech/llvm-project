@@ -72,7 +72,8 @@ public:
   void processR_PC(RelType type, uint64_t offset, int64_t addend, Symbol &sym) {
     if (LLVM_UNLIKELY(sym.isGnuIFunc()))
       sym.setFlags(HAS_DIRECT_RELOC);
-    if (sym.isPreemptible || (isAbsolute(sym) && ctx.arg.isPic))
+    if (sym.isPreemptible || (isAbsolute(sym) && ctx.arg.isPic) ||
+        isDlsSymbol(sym) || (sec->flags & llvm::ELF::SHF_DLS))
       processAux(R_PC, type, offset, sym, addend);
     else
       sec->addReloc({R_PC, type, offset, addend, &sym});
@@ -83,7 +84,8 @@ public:
   // to R_PC (direct call).
   void processR_PLT_PC(RelType type, uint64_t offset, int64_t addend,
                        Symbol &sym) {
-    if (LLVM_UNLIKELY(sym.isGnuIFunc())) {
+    if (LLVM_UNLIKELY(sym.isGnuIFunc() || isDlsSymbol(sym) ||
+                      (sec->flags & llvm::ELF::SHF_DLS))) {
       process(R_PLT_PC, type, offset, sym, addend);
       return;
     }

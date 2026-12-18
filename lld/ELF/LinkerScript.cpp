@@ -161,13 +161,16 @@ StringRef LinkerScript::getOutputSectionName(const InputSection *s) const {
       }
     }
 
+  // clang-format off
   for (StringRef v : {".data.rel.ro", ".data",       ".rodata",
                       ".bss.rel.ro",  ".bss",        ".ldata",
                       ".lrodata",     ".lbss",       ".gcc_except_table",
                       ".init_array",  ".fini_array", ".tbss",
-                      ".tdata",       ".ARM.exidx",  ".ARM.extab",
-                      ".ctors",       ".dtors",      ".sbss",
-                      ".sdata",       ".srodata",    ".gnu.build.attributes"})
+                      ".tdata",       ".dlsbss",     ".dlsdata",
+                      ".ARM.exidx",   ".ARM.extab",  ".ctors",
+                      ".dtors",       ".sbss",       ".sdata",
+                      ".srodata",     ".gnu.build.attributes"})
+    // clang-format on
     if (isSectionPrefix(v, s->name()))
       return v;
 
@@ -1270,6 +1273,7 @@ static OutputSection *findFirstSection(Ctx &ctx, PhdrEntry *load) {
 // symbol assignments. Return true if the output section's address has changed.
 bool LinkerScript::assignOffsets(OutputSection *sec) {
   const bool isTbss = (sec->flags & SHF_TLS) && sec->type == SHT_NOBITS;
+  const bool isDlsbss = (sec->flags & SHF_DLS) && sec->type == SHT_NOBITS;
   const bool sameMemRegion = state->memRegion == sec->memRegion;
   const bool prevLMARegionIsDefault = state->lmaRegion == nullptr;
   const uint64_t savedDot = dot;
@@ -1287,6 +1291,11 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
       state->tbssAddr = dot;
     else
       dot = state->tbssAddr;
+  } else if (isDlsbss && !sec->addrExpr) {
+    if (state->dlsbssAddr == 0)
+      state->dlsbssAddr = dot;
+    else
+      dot = state->dlsbssAddr;
   } else {
     // If there is an explicit address expression this takes precedence over
     // the memory region address.
@@ -1409,6 +1418,9 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
     // NOBITS TLS sections are similar. Additionally save the end address.
     state->tbssAddr = dot;
     dot = savedDot;
+  } else if (isDlsbss) {
+    state->dlsbssAddr = dot;
+    dot = savedDot;
   }
   return addressChanged;
 }
@@ -1529,8 +1541,8 @@ void LinkerScript::adjustOutputSections() {
       sec->anchor.markDead();
       cmd = nullptr;
     } else {
-      seenRelro |=
-          sec->relro && !(sec->type == SHT_NOBITS && (sec->flags & SHF_TLS));
+      seenRelro |= sec->relro && !(sec->type == SHT_NOBITS &&
+                                   (sec->flags & (SHF_TLS | SHF_DLS)));
     }
   }
 

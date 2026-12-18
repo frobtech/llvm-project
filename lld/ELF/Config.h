@@ -451,7 +451,9 @@ struct Config {
   bool zNow;
   bool zOrigin;
   bool zPacPlt;
+  bool zDls = false;
   bool zRelro;
+  bool noDynamicLinker = false;
   bool zRodynamic;
   bool zSectionHeader;
   bool zShstk;
@@ -665,6 +667,7 @@ struct Ctx : CommonLinkerContext {
   // Writer is initialized.
   uint8_t *bufferStart = nullptr;
   PhdrEntry *tlsPhdr = nullptr;
+  PhdrEntry *dlsPhdr = nullptr;
   SmallVector<std::unique_ptr<PhdrEntry>, 0> phdrs;
   struct OutSections {
     std::unique_ptr<OutputSection> elfHeader;
@@ -767,6 +770,8 @@ struct Ctx : CommonLinkerContext {
   std::atomic<bool> hasTlsIe{false};
   // True if we need to reserve two .got entries for local-dynamic TLS model.
   std::atomic<bool> needsTlsLd{false};
+  // Deduplicates missing PT_DLS diagnostics across symbol VA lookups.
+  std::atomic<bool> reportedMissingDlsPhdr{false};
   // True if all native vtable symbols have corresponding type info symbols
   // during LTO.
   bool ltoAllVtablesHaveTypeInfos = false;

@@ -47,7 +47,7 @@ uint32_t OutputSection::getPhdrFlags() const {
       (ctx.arg.emachine == EM_AARCH64 && (flags & SHF_AARCH64_PURECODE));
   if (!purecode)
     ret |= PF_R;
-  if (flags & SHF_WRITE)
+  if ((flags & SHF_WRITE) && !(flags & SHF_DLS))
     ret |= PF_W;
   if (flags & SHF_EXECINSTR)
     ret |= PF_X;
@@ -158,7 +158,7 @@ void OutputSection::commitSection(InputSection *isec) {
     flags = isec->flags;
   } else {
     // Otherwise, check if new type or flags are compatible with existing ones.
-    if ((flags ^ isec->flags) & SHF_TLS)
+    if ((flags ^ isec->flags) & (SHF_TLS | SHF_DLS))
       ErrAlways(ctx) << "incompatible section flags for " << name << "\n>>> "
                      << isec << ": 0x" << utohexstr(isec->flags, true)
                      << "\n>>> output section " << name << ": 0x"

@@ -723,8 +723,10 @@ static StringRef getDynamicLinker(Ctx &ctx, opt::InputArgList &args) {
   auto *arg = args.getLastArg(OPT_dynamic_linker, OPT_no_dynamic_linker);
   if (!arg)
     return "";
-  if (arg->getOption().getID() == OPT_no_dynamic_linker)
+  if (arg->getOption().getID() == OPT_no_dynamic_linker) {
+    ctx.arg.noDynamicLinker = true;
     return "";
+  }
   return arg->getValue();
 }
 
@@ -1579,6 +1581,10 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.zNow = getZFlag(args, "now", "lazy", false);
   ctx.arg.zOrigin = hasZOption(args, "origin");
   ctx.arg.zPacPlt = getZFlag(args, "pac-plt", "nopac-plt", false);
+  // DLS needs runtime support, so a final link only keeps SHF_DLS when asked
+  // to with -z dls. A relocatable link always preserves it, whichever option
+  // it is given.
+  ctx.arg.zDls = getZFlag(args, "dls", "nodls", false);
   ctx.arg.zRelro = getZFlag(args, "relro", "norelro", true);
   ctx.arg.zRetpolineplt = hasZOption(args, "retpolineplt");
   ctx.arg.zRodynamic = hasZOption(args, "rodynamic");

@@ -925,6 +925,34 @@ The object will omit the
 .Dv PT_GNU_RELRO
 segment.
 .Pp
+.It Cm dls
+Preserve
+.Dv SHF_DLS
+sections, emit
+.Dv PT_DLS ,
+and encode defined DLS symbols with
+.Dv SHN_DLS .
+This requires support in the dynamic loader, so it must be requested
+explicitly.
+A relocatable link
+.Pq Fl r
+always preserves
+.Dv SHF_DLS
+sections.
+.Pp
+.It Cm nodls
+Strip
+.Dv SHF_DLS
+from input sections and fold
+.Pa .dlsdata
+and
+.Pa .dlsbss
+into
+.Pa .data
+and
+.Pa .bss
+(default).
+.Pp
 .It Cm nosectionheader
 Don't generate the section header table.
 .Pp

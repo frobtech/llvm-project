@@ -995,6 +995,9 @@ uint64_t InputSection::getRelocTargetVA(Ctx &ctx, const Relocation &r,
         dest = r.sym->getVA(ctx, a);
     } else {
       dest = r.sym->getVA(ctx, a);
+      if ((flags & SHF_DLS) && !ctx.arg.relocatable && isDlsSymbol(*r.sym) &&
+          ctx.dlsPhdr && ctx.dlsPhdr->firstSec)
+        p -= ctx.dlsPhdr->firstSec->addr;
     }
     return dest - p;
   }
@@ -1198,6 +1201,41 @@ void InputSection::relocateNonAlloc(Ctx &ctx, uint8_t *buf) {
     // as REL, needs the implicit addend updated.
     if (ctx.arg.relocatable && (!implicit || sym.type != STT_SECTION))
       continue;
+
+    // Static address-width absolute relocations in non-SHF_ALLOC sections
+    // targeting SHF_DLS symbols encode the zero-based DLS byte offset with the
+    // most-significant bit set (gABI), reserving -1 and -2 for tombstones.
+    if (LLVM_LIKELY(expr == R_ABS) && !ctx.arg.relocatable &&
+        type == target.symbolicRel && isDlsSymbol(sym)) {
+      uint64_t baseOff = sym.getVA(ctx, 0);
+      uint64_t maxOff = bits == 32 ? 0x7ffffffeULL : 0x7ffffffffffffffeULL;
+      uint64_t off = 0;
+      bool overflow = false;
+      if (addend < 0) {
+        // Compute -addend in uint64_t to avoid UB on INT64_MIN.
+        uint64_t negAddend = ~uint64_t(addend) + 1;
+        if (negAddend > baseOff)
+          overflow = true;
+        else
+          off = baseOff - negAddend;
+      } else {
+        uint64_t posAddend = uint64_t(addend);
+        if (baseOff > UINT64_MAX - posAddend)
+          overflow = true;
+        else
+          off = baseOff + posAddend;
+      }
+      if (overflow || off >= maxOff) {
+        Err(ctx) << getLocation(offset) << ": relocation " << type
+                 << " out of range for DLS symbol '" << &sym << "'";
+        continue;
+      }
+      uint64_t encoded = SignExtend64<bits>(off | (uint64_t(1) << (bits - 1)));
+      if (emachine == EM_X86_64 && type == R_X86_64_32)
+        encoded = static_cast<uint32_t>(encoded);
+      target.relocateNoSym(bufLoc, type, encoded);
+      continue;
+    }
 
     // R_ABS/R_DTPREL and some other relocations can be used from non-SHF_ALLOC
     // sections.

@@ -462,9 +462,9 @@ public:
 
   SharedSymbol(InputFile &file, StringRef name, uint8_t binding,
                uint8_t stOther, uint8_t type, uint64_t value, uint64_t size,
-               uint32_t alignment)
+               uint32_t alignment, bool isDls = false)
       : Symbol(SharedKind, &file, name, binding, stOther, type), value(value),
-        size(size), alignment(alignment) {
+        size(size), alignment(alignment), isDls(isDls) {
     dsoProtected = visibility() == llvm::ELF::STV_PROTECTED;
     // GNU ifunc is a mechanism to allow user-supplied functions to
     // resolve PLT slot values at load-time. This is contrary to the
@@ -492,12 +492,16 @@ public:
     s.value = value;
     s.size = size;
     s.alignment = alignment;
+    s.isDls = isDls;
   }
 
   uint64_t value; // st_value
   uint64_t size;  // st_size
   uint32_t alignment;
+  bool isDls = false;
 };
+
+bool isDlsSymbol(const Symbol &sym);
 
 // LazySymbol symbols represent symbols in object files between --start-lib and
 // --end-lib options. LLD also handles traditional archives as if all the files

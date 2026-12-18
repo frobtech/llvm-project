@@ -2120,13 +2120,38 @@ static BssSection *getCommonSec(bool relocatable, Symbol *sym) {
   return nullptr;
 }
 
-static uint32_t getSymSectionIndex(Symbol *sym) {
+static bool isTargetMappingSymbol(Ctx &ctx, const Symbol &sym) {
+  if (!sym.isLocal() || sym.type != STT_NOTYPE)
+    return false;
+  // Match the mapping symbols (and RISC-V fake label-difference labels) that
+  // ELFObjectFile treats as format-specific, including RISC-V $x<isa>.
+  StringRef name = sym.getName();
+  switch (ctx.arg.emachine) {
+  case EM_AARCH64:
+    return name.starts_with("$d") || name.starts_with("$x");
+  case EM_ARM:
+    return name.starts_with("$a") || name.starts_with("$d") ||
+           name.starts_with("$t");
+  case EM_CSKY:
+    return name.starts_with("$d") || name.starts_with("$t");
+  case EM_RISCV:
+    return name == ".L0 " || name.starts_with("$d") || name.starts_with("$x");
+  default:
+    return false;
+  }
+}
+
+static uint32_t getSymSectionIndex(Ctx &ctx, Symbol *sym) {
   assert(!(sym->hasFlag(NEEDS_COPY) && sym->isObject()));
   if (!isa<Defined>(sym) || sym->hasFlag(NEEDS_COPY))
     return SHN_UNDEF;
-  if (const OutputSection *os = sym->getOutputSection())
+  if (const OutputSection *os = sym->getOutputSection()) {
+    if (!ctx.arg.relocatable && !sym->isSection() &&
+        !isTargetMappingSymbol(ctx, *sym) && (os->flags & SHF_DLS))
+      return SHN_DLS;
     return os->sectionIndex >= SHN_LORESERVE ? (uint32_t)SHN_XINDEX
                                              : os->sectionIndex;
+  }
   return SHN_ABS;
 }
 
@@ -2154,9 +2179,23 @@ template <class ELFT> void SymbolTableSection::writeToImpl(uint8_t *buf) {
       eSym->st_value = commonSec->addralign();
       eSym->st_size = cast<Defined>(sym)->size;
     } else {
-      const uint32_t shndx = getSymSectionIndex(sym);
+      const uint32_t shndx = getSymSectionIndex(ctx, sym);
+      if (shndx == SHN_DLS &&
+          (sym->type == STT_FUNC || sym->type == STT_FILE ||
+           sym->type == STT_TLS || sym->type == STT_GNU_IFUNC) &&
+          (!strTabSec.isDynamic() || !ctx.in.symTab ||
+           !ctx.in.symTab->getParent()))
+        Err(ctx) << sym->file
+                 << ": invalid symbol type for SHN_DLS symbol: " << sym;
       eSym->st_shndx = shndx;
-      eSym->st_value = sym->getVA(ctx);
+      uint64_t va = sym->getVA(ctx);
+      if (!relocatable &&
+          (sym->isSection() || isTargetMappingSymbol(ctx, *sym))) {
+        const OutputSection *os = sym->getOutputSection();
+        if (os && (os->flags & SHF_DLS) && ctx.dlsPhdr && ctx.dlsPhdr->firstSec)
+          va += ctx.dlsPhdr->firstSec->addr;
+      }
+      eSym->st_value = va;
       // Copy symbol size if it is a defined symbol. st_size is not
       // significant for undefined symbols, so whether copying it or not is up
       // to us if that's the case. We'll leave it as zero because by not
@@ -2217,7 +2256,7 @@ void SymtabShndxSection::writeTo(uint8_t *buf) {
   bool relocatable = ctx.arg.relocatable;
   for (const SymbolTableEntry &entry : ctx.in.symTab->getSymbols()) {
     if (!getCommonSec(relocatable, entry.sym) &&
-        getSymSectionIndex(entry.sym) == SHN_XINDEX)
+        getSymSectionIndex(ctx, entry.sym) == SHN_XINDEX)
       write32(ctx, buf, entry.sym->getOutputSection()->sectionIndex);
     buf += 4;
   }

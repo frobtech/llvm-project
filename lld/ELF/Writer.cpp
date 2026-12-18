@@ -566,7 +566,7 @@ static bool isRelroSection(Ctx &ctx, const OutputSection *sec) {
   // RELRO is for sections that are essentially read-only but need to
   // be writable only at process startup to allow dynamic linker to
   // apply relocations.
-  if (!(flags & SHF_ALLOC) || !(flags & SHF_WRITE))
+  if (!(flags & SHF_ALLOC) || !(flags & SHF_WRITE) || (flags & SHF_DLS))
     return false;
 
   // Once initialized, TLS data segments are used as data templates
@@ -683,10 +683,14 @@ unsigned elf::getSectionRank(Ctx &ctx, OutputSection &osec) {
   // .bss.rel.ro) | .bss), but it may waste more bytes due to 2 alignment
   // places.
   bool isExec = osec.flags & SHF_EXECINSTR;
-  bool isWrite = osec.flags & SHF_WRITE;
+  bool isWrite = (osec.flags & SHF_WRITE) && !(osec.flags & SHF_DLS);
   bool isLarge = osec.flags & SHF_X86_64_LARGE && ctx.arg.emachine == EM_X86_64;
 
   if (!isWrite && !isExec) {
+    if (osec.flags & SHF_DLS)
+      return rank | RF_LARGE | RF_RODATA | RF_NOT_RELRO |
+             (osec.type == SHT_NOBITS ? RF_BSS : 0);
+
     // By default, place large sections after .bss in the order
     // .ltext/.lrodata/.ldata/.lbss, away from small sections and the ELF
     // header. .ltext is first as small code may reference it with 32-bit
@@ -2103,11 +2107,31 @@ void Writer::finalizeSections() {
         (ctx.arg.is64 ? sizeof(ELF64LE::Phdr) : sizeof(ELF32LE::Phdr)) *
         ctx.phdrs.size();
 
-    // Find the TLS segment. This happens before the section layout loop so that
-    // Android relocation packing can look up TLS symbol addresses.
-    for (auto &p : ctx.phdrs)
+    // Find the TLS and DLS segments before the section layout loop so symbol
+    // offsets can be computed during section finalization.
+    for (auto &p : ctx.phdrs) {
       if (p->p_type == PT_TLS)
         ctx.tlsPhdr = p.get();
+      else if (p->p_type == PT_DLS) {
+        if (ctx.dlsPhdr)
+          Err(ctx) << "at most one PT_DLS program header is allowed";
+        else
+          ctx.dlsPhdr = p.get();
+      }
+    }
+    if (ctx.dlsPhdr && ctx.dlsPhdr->firstSec) {
+      if (!ctx.hasDynsym || !ctx.in.dynamic || !ctx.in.dynamic->getParent() ||
+          (!ctx.arg.shared && (ctx.arg.isStatic || ctx.arg.noDynamicLinker)))
+        Err(ctx) << "PT_DLS requires a dynamic loader; pass -z nodls";
+      // DLS symbol values are offsets from the first SHF_DLS section's
+      // address, and the loader places the arena at a p_align boundary, so
+      // the first section must be p_align aligned. This holds when it is
+      // SHT_NOBITS too: then it occupies no PT_LOAD space and the address
+      // chain for NOBITS SHF_DLS sections is discarded after layout.
+      ctx.dlsPhdr->p_align = std::max<uint64_t>(ctx.dlsPhdr->p_align, 1);
+      ctx.dlsPhdr->firstSec->addralign =
+          std::max(ctx.dlsPhdr->firstSec->addralign, ctx.dlsPhdr->p_align);
+    }
   }
 
   // Some symbols are defined in term of program headers. Now that we
@@ -2321,10 +2345,9 @@ static bool needsPtLoad(OutputSection *sec) {
   if (!(sec->flags & SHF_ALLOC))
     return false;
 
-  // Don't allocate VA space for TLS NOBITS sections. The PT_TLS PHDR is
-  // responsible for allocating space for them, not the PT_LOAD that
-  // contains the TLS initialization image.
-  if ((sec->flags & SHF_TLS) && sec->type == SHT_NOBITS)
+  // Don't allocate VA space for TLS or DLS NOBITS sections.
+  // PT_TLS and PT_DLS allocate runtime space for them outside PT_LOAD.
+  if ((sec->flags & (SHF_TLS | SHF_DLS)) && sec->type == SHT_NOBITS)
     return false;
   return true;
 }
@@ -2447,6 +2470,14 @@ SmallVector<std::unique_ptr<PhdrEntry>, 0> Writer::createPhdrs() {
       tlsHdr->add(sec);
   if (tlsHdr->firstSec)
     ret.push_back(std::move(tlsHdr));
+
+  // Add a DLS segment if any.
+  auto dlsHdr = std::make_unique<PhdrEntry>(ctx, PT_DLS, PF_R);
+  for (OutputSection *sec : ctx.outputSections)
+    if (sec->flags & SHF_DLS)
+      dlsHdr->add(sec);
+  if (dlsHdr->firstSec)
+    ret.push_back(std::move(dlsHdr));
 
   // Add an entry for .dynamic.
   if (ctx.in.dynamic)
@@ -2739,11 +2770,21 @@ void Writer::setPhdrs() {
         p->p_filesz += last->size;
 
       p->p_memsz = last->addr + last->size - first->addr;
-      p->p_offset = first->offset;
-      p->p_vaddr = first->addr;
+      if (p->p_type == PT_DLS && p->p_filesz == 0) {
+        p->p_offset = 0;
+        p->p_vaddr = 0;
+        p->p_paddr = 0;
+        // PT_DLS requires non-zero p_memsz; reserve 1 byte if all SHF_DLS
+        // sections are empty.
+        if (p->p_memsz == 0)
+          p->p_memsz = 1;
+      } else {
+        p->p_offset = first->offset;
+        p->p_vaddr = first->addr;
 
-      if (!p->hasLMA)
-        p->p_paddr = first->getLMA();
+        if (!p->hasLMA)
+          p->p_paddr = first->getLMA();
+      }
     }
   }
 }
@@ -2826,9 +2867,68 @@ void Writer::checkSections() {
   // ranges in the file.
   std::vector<SectionOffset> vmas;
   for (OutputSection *sec : ctx.outputSections)
-    if (sec->size > 0 && (sec->flags & SHF_ALLOC) && !(sec->flags & SHF_TLS))
+    if (sec->size > 0 && (sec->flags & SHF_ALLOC) && !(sec->flags & SHF_TLS) &&
+        !((sec->flags & SHF_DLS) && sec->type == SHT_NOBITS))
       vmas.push_back({sec, sec->addr});
   checkOverlap(ctx, "virtual address", vmas, true);
+
+  OutputSection *firstDls = nullptr;
+  OutputSection *lastDls = nullptr;
+  OutputSection *interveningNonDls = nullptr;
+  PhdrEntry *dlsPtLoad = nullptr;
+  bool dlsPtLoadInvalid = false;
+  bool seenDlsNobits = false;
+  std::vector<SectionOffset> dlsVmas;
+  for (OutputSection *sec : ctx.outputSections) {
+    if (!(sec->flags & SHF_ALLOC))
+      continue;
+    if (sec->flags & SHF_DLS) {
+      if (!firstDls)
+        firstDls = sec;
+      else if (interveningNonDls)
+        Err(ctx) << "SHF_DLS output sections must be contiguous; non-SHF_DLS "
+                    "section "
+                 << interveningNonDls->name << " precedes " << sec->name;
+      lastDls = sec;
+      if (sec->type == SHT_NOBITS) {
+        seenDlsNobits = true;
+      } else {
+        if (seenDlsNobits)
+          Err(ctx) << "PROGBITS SHF_DLS section " << sec->name
+                   << " cannot follow NOBITS SHF_DLS section";
+        if (!sec->ptLoad || (sec->ptLoad->p_flags & (PF_R | PF_W)) != PF_R ||
+            (dlsPtLoad && sec->ptLoad != dlsPtLoad))
+          dlsPtLoadInvalid = true;
+        else if (!dlsPtLoad)
+          dlsPtLoad = sec->ptLoad;
+      }
+      if (sec->size > 0)
+        dlsVmas.push_back({sec, sec->addr});
+    } else if (firstDls && !interveningNonDls) {
+      interveningNonDls = sec;
+    }
+  }
+  if (!dlsVmas.empty())
+    checkOverlap(ctx, "DLS arena offset", dlsVmas, true);
+  if (firstDls && (!ctx.dlsPhdr || ctx.dlsPhdr->firstSec != firstDls ||
+                   ctx.dlsPhdr->lastSec != lastDls))
+    Err(ctx) << "PT_DLS segment must cover all SHF_DLS output sections";
+  if (ctx.dlsPhdr) {
+    if (!firstDls || ctx.dlsPhdr->p_memsz == 0)
+      Err(ctx) << "PT_DLS segment must have non-zero size and cover SHF_DLS "
+                  "output sections";
+    if (ctx.dlsPhdr->p_flags != PF_R)
+      Err(ctx) << "PT_DLS segment flags must be PF_R";
+    if (ctx.dlsPhdr->p_filesz > 0 && dlsPtLoadInvalid)
+      Err(ctx) << "PT_DLS initialization image must reside in a single "
+                  "read-only PT_LOAD segment";
+    if (ctx.dlsPhdr->firstSec && ctx.dlsPhdr->p_align > 1 &&
+        (ctx.dlsPhdr->firstSec->addr % ctx.dlsPhdr->p_align) != 0)
+      Err(ctx) << "first SHF_DLS output section " << ctx.dlsPhdr->firstSec->name
+               << " address 0x" << utohexstr(ctx.dlsPhdr->firstSec->addr, true)
+               << " is not aligned to PT_DLS alignment 0x"
+               << utohexstr(ctx.dlsPhdr->p_align, true);
+  }
 
   // Finally, check that the load addresses don't overlap. This will
   // usually be the same as the virtual addresses but can be different

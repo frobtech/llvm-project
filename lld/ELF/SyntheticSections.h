@@ -1318,6 +1318,7 @@ Defined *addSyntheticLocal(Ctx &ctx, StringRef name, uint8_t type,
                            InputSection &section);
 
 void addVerneed(Ctx &, Symbol &ss);
+void addDlsVerneed(Ctx &);
 
 // This describes a program header entry.
 // Each contains type, access flags and range of output sections that will be

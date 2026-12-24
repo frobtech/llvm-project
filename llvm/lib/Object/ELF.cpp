@@ -270,6 +270,8 @@ uint32_t llvm::object::getELFRelativeRelocationType(uint32_t Machine) {
 
 uint32_t llvm::object::getELFDlsRelativeRelocationType(uint32_t Machine) {
   switch (Machine) {
+  case ELF::EM_RISCV:
+    return ELF::R_RISCV_DLS_RELATIVE;
   default:
     break;
   }

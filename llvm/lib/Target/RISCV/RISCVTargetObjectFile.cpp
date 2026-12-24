@@ -92,7 +92,7 @@ bool RISCVELFTargetObjectFile::isGlobalInSmallSection(
     const GlobalObject *GO, const TargetMachine &TM) const {
   // Only global variables, not functions.
   const GlobalVariable *GVA = dyn_cast<GlobalVariable>(GO);
-  if (!GVA)
+  if (!GVA || TM.shouldUseDls(GVA))
     return false;
 
   // If the variable has an explicit section, it is placed in that section.

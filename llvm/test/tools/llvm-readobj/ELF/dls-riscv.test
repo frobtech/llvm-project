@@ -1,0 +1,120 @@
+## Check R_RISCV_DLS_RELATIVE (66) and DT_DLS_RELR decoding in
+## llvm-readelf / llvm-readobj for RV64 and RV32.
+
+# RUN: split-file %s %t
+
+# RUN: yaml2obj %t/rv64.yaml -o %t/rv64.so
+# RUN: llvm-readelf -r %t/rv64.so | FileCheck %s --check-prefix=RV64
+# RUN: llvm-readobj -r %t/rv64.so | FileCheck %s --check-prefix=RV64-LLVM
+
+# RV64:      Relocation section '.rela.dyn' at offset {{.*}} contains 1 entries:
+# RV64:      0000000000002000  0000000000000042 R_RISCV_DLS_RELATIVE      8
+
+# RV64-LLVM:      Section ({{[0-9]+}}) .rela.dyn {
+# RV64-LLVM-NEXT:   0x2000 R_RISCV_DLS_RELATIVE - 0x8
+# RV64-LLVM-NEXT: }
+# RV64-LLVM-NEXT: Section ({{[0-9]+}}) .relr.dls.dyn {
+# RV64-LLVM-NEXT:   0x2008 R_RISCV_DLS_RELATIVE -
+# RV64-LLVM-NEXT: }
+
+# RUN: yaml2obj %t/rv32.yaml -o %t/rv32.so
+# RUN: llvm-readelf -r %t/rv32.so | FileCheck %s --check-prefix=RV32
+# RUN: llvm-readobj -r %t/rv32.so | FileCheck %s --check-prefix=RV32-LLVM
+
+# RV32:      Relocation section '.rela.dyn' at offset {{.*}} contains 1 entries:
+# RV32:      00002000  00000042 R_RISCV_DLS_RELATIVE      4
+
+# RV32-LLVM:      Section ({{[0-9]+}}) .rela.dyn {
+# RV32-LLVM-NEXT:   0x2000 R_RISCV_DLS_RELATIVE - 0x4
+# RV32-LLVM-NEXT: }
+# RV32-LLVM-NEXT: Section ({{[0-9]+}}) .relr.dls.dyn {
+# RV32-LLVM-NEXT:   0x2004 R_RISCV_DLS_RELATIVE -
+# RV32-LLVM-NEXT: }
+
+#--- rv64.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_RISCV
+Sections:
+  - Name:  .rela.dyn
+    Type:  SHT_RELA
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1000
+    Relocations:
+      - Offset: 0x2000
+        Type:   R_RISCV_DLS_RELATIVE
+        Addend: 0x8
+  - Name:  .relr.dls.dyn
+    Type:  SHT_RELR
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1018
+    Entries: [ 0x0000000000002008 ]
+  - Name:  .dynamic
+    Type:  SHT_DYNAMIC
+    Flags: [ SHF_ALLOC, SHF_WRITE ]
+    Address: 0x1020
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x1018
+      - Tag:   DT_DLS_RELRSZ
+        Value: 8
+      - Tag:   DT_NULL
+        Value: 0
+ProgramHeaders:
+  - Type:  PT_LOAD
+    Flags: [ PF_R ]
+    VAddr: 0x1000
+    FirstSec: .rela.dyn
+    LastSec:  .dynamic
+  - Type:  PT_DYNAMIC
+    Flags: [ PF_R, PF_W ]
+    VAddr: 0x1020
+    FirstSec: .dynamic
+    LastSec:  .dynamic
+
+#--- rv32.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS32
+  Data:    ELFDATA2LSB
+  Type:    ET_DYN
+  Machine: EM_RISCV
+Sections:
+  - Name:  .rela.dyn
+    Type:  SHT_RELA
+    Flags: [ SHF_ALLOC ]
+    Address: 0x1000
+    Relocations:
+      - Offset: 0x2000
+        Type:   R_RISCV_DLS_RELATIVE
+        Addend: 0x4
+  - Name:  .relr.dls.dyn
+    Type:  SHT_RELR
+    Flags: [ SHF_ALLOC ]
+    Address: 0x100c
+    Entries: [ 0x00002004 ]
+  - Name:  .dynamic
+    Type:  SHT_DYNAMIC
+    Flags: [ SHF_ALLOC, SHF_WRITE ]
+    Address: 0x1010
+    Entries:
+      - Tag:   DT_DLS_RELR
+        Value: 0x100c
+      - Tag:   DT_DLS_RELRSZ
+        Value: 4
+      - Tag:   DT_NULL
+        Value: 0
+ProgramHeaders:
+  - Type:  PT_LOAD
+    Flags: [ PF_R ]
+    VAddr: 0x1000
+    FirstSec: .rela.dyn
+    LastSec:  .dynamic
+  - Type:  PT_DYNAMIC
+    Flags: [ PF_R, PF_W ]
+    VAddr: 0x1010
+    FirstSec: .dynamic
+    LastSec:  .dynamic

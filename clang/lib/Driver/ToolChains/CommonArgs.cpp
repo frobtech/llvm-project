@@ -1015,7 +1015,9 @@ void tools::addSeparateSectionFlags(const llvm::Triple &Triple,
     CmdArgs.push_back("-fdata-sections");
 }
 
-bool tools::isDlsSupported(const llvm::Triple &Triple) { return false; }
+bool tools::isDlsSupported(const llvm::Triple &Triple) {
+  return Triple.isOSBinFormatELF() && Triple.isAArch64();
+}
 
 bool tools::isDlsEnabled(const llvm::Triple &Triple, const ArgList &Args,
                          bool IsPIE) {

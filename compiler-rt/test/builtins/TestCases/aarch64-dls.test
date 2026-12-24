@@ -1,0 +1,40 @@
+; REQUIRES: clang, aarch64-target-arch
+;
+; Verify that under -fPIC -fdls (__DLS__ defined), AArch64 builtins assembly
+; accesses __aarch64_have_lse_atomics (lse.S) and __aarch64_cpu_features
+; (sme-abi.S) via GOT relocations rather than direct PC-relative relocations,
+; while non-DLS builds keep direct PC-relative relocations.
+;
+; RUN: %clang --target=aarch64-unknown-linux-gnu -fPIC -fdls -I%crt_src/lib/builtins \
+; RUN:   -DL_cas -DSIZE=4 -DMODEL=1 -c %crt_src/lib/builtins/aarch64/lse.S -o %t.lse-dls.o
+; RUN: llvm-readobj -r %t.lse-dls.o | FileCheck %s --check-prefix=LSE-DLS
+;
+; RUN: %clang --target=aarch64-unknown-linux-gnu -fPIC -fno-dls -I%crt_src/lib/builtins \
+; RUN:   -DL_cas -DSIZE=4 -DMODEL=1 -c %crt_src/lib/builtins/aarch64/lse.S -o %t.lse-nodls.o
+; RUN: llvm-readobj -r %t.lse-nodls.o | FileCheck %s --check-prefix=LSE-NODLS
+;
+; RUN: %clang --target=aarch64-unknown-linux-gnu -fPIC -fdls -I%crt_src/lib/builtins \
+; RUN:   -c %crt_src/lib/builtins/aarch64/sme-abi.S -o %t.sme-dls.o
+; RUN: llvm-readobj -r %t.sme-dls.o | FileCheck %s --check-prefix=SME-DLS
+;
+; RUN: %clang --target=aarch64-unknown-linux-gnu -fPIC -fno-dls -I%crt_src/lib/builtins \
+; RUN:   -c %crt_src/lib/builtins/aarch64/sme-abi.S -o %t.sme-nodls.o
+; RUN: llvm-readobj -r %t.sme-nodls.o | FileCheck %s --check-prefix=SME-NODLS
+;
+; LSE-DLS-NOT: R_AARCH64_ADR_PREL_PG_HI21 __aarch64_have_lse_atomics
+; LSE-DLS:     R_AARCH64_ADR_GOT_PAGE __aarch64_have_lse_atomics 0x0
+; LSE-DLS:     R_AARCH64_LD64_GOT_LO12_NC __aarch64_have_lse_atomics 0x0
+; LSE-DLS-NOT: R_AARCH64_ADR_PREL_PG_HI21 __aarch64_have_lse_atomics
+;
+; LSE-NODLS-NOT: R_AARCH64_ADR_GOT_PAGE
+; LSE-NODLS:     R_AARCH64_ADR_PREL_PG_HI21 __aarch64_have_lse_atomics 0x0
+; LSE-NODLS:     R_AARCH64_LDST8_ABS_LO12_NC __aarch64_have_lse_atomics 0x0
+;
+; SME-DLS-NOT: R_AARCH64_ADR_PREL_PG_HI21 __aarch64_cpu_features
+; SME-DLS:     R_AARCH64_ADR_GOT_PAGE __aarch64_cpu_features 0x0
+; SME-DLS:     R_AARCH64_LD64_GOT_LO12_NC __aarch64_cpu_features 0x0
+; SME-DLS-NOT: R_AARCH64_ADR_PREL_PG_HI21 __aarch64_cpu_features
+;
+; SME-NODLS-NOT: R_AARCH64_ADR_GOT_PAGE
+; SME-NODLS:     R_AARCH64_ADR_PREL_PG_HI21 __aarch64_cpu_features 0x0
+; SME-NODLS:     R_AARCH64_LDST64_ABS_LO12_NC __aarch64_cpu_features 0x0

@@ -706,6 +706,13 @@ static void addRelativeReloc(Ctx &ctx, InputSection &isec, uint64_t offsetInSec,
       ctx.arg.emachine == EM_AARCH64 && type == R_AARCH64_AUTH_ABS64;
 
   if (isDlsSymbol(sym) && !oneof<R_GOT, RE_LOONGARCH_GOT>(expr)) {
+    if (isAArch64Auth) {
+      ctx.hasDlsRelativeReloc.store(true, std::memory_order_relaxed);
+      ctx.in.relaDyn->addRelativeReloc<concurrent>(R_AARCH64_AUTH_DLS_RELATIVE,
+                                                   isec, offsetInSec, sym,
+                                                   addend, type, expr, shard);
+      return;
+    }
     if (ctx.target->dlsRelativeRel == 0) {
       Err(ctx) << "target does not support R_*_DLS_RELATIVE relocations for "
                   "symbol: "
@@ -817,9 +824,17 @@ static void addGotAuthEntry(Ctx &ctx, Symbol &sym) {
 
   // Signed GOT requires dynamic relocation unless the symbol is
   // non-preemptible and undefined.
-  if (!sym.isUndefined())
-    ctx.in.relaDyn->addReloc(
-        {R_AARCH64_AUTH_RELATIVE, ctx.in.got.get(), off, false, sym, 0, R_ABS});
+  if (!sym.isUndefined()) {
+    if (isDlsSymbol(sym)) {
+      ctx.hasDlsRelativeReloc.store(true, std::memory_order_relaxed);
+      ctx.in.relaDyn->addRelativeReloc(R_AARCH64_AUTH_DLS_RELATIVE, *ctx.in.got,
+                                       off, sym, 0, R_AARCH64_AUTH_ABS64,
+                                       R_ABS);
+    } else {
+      ctx.in.relaDyn->addReloc({R_AARCH64_AUTH_RELATIVE, ctx.in.got.get(), off,
+                                false, sym, 0, R_ABS});
+    }
+  }
 }
 
 static void addTpOffsetGotEntry(Ctx &ctx, Symbol &sym) {

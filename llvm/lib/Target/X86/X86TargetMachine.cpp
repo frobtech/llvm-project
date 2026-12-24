@@ -78,6 +78,7 @@ extern "C" LLVM_C_ABI void LLVMInitializeX86Target() {
   initializeMachineKCFILegacyPass(PR);
   initializeX86LowerTileCopyLegacyPass(PR);
   initializeX86ExpandPseudoLegacyPass(PR);
+  initializeX86DlsGotRelaxationLegacyPass(PR);
   initializeX86DomainReassignmentLegacyPass(PR);
   initializeX86AvoidSFBLegacyPass(PR);
   initializeX86AvoidTrailingCallLegacyPassPass(PR);
@@ -571,6 +572,11 @@ void X86PassConfig::addPreEmitPass() {
 
 void X86PassConfig::addPreEmitPass2() {
   const Triple &TT = TM->getTargetTriple();
+
+  if (TT.isOSBinFormatELF() && TT.isX86_64() &&
+      TM->getProgramPointerSize() == 8 &&
+      TM->getRelocationModel() == Reloc::PIC_)
+    addPass(createX86DlsGotRelaxationLegacyPass());
 
   // The X86 Speculative Execution Pass must run after all control
   // flow graph modifying passes. As a result it was listed to run right before

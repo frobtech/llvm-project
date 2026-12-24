@@ -1,0 +1,37 @@
+## Test yaml2obj, obj2yaml, llvm-readobj, and llvm-readelf support for
+## R_X86_64_DLS_DISP32 (53 = 0x35).
+
+# RUN: yaml2obj %s -o %t.x86_64.o
+# RUN: llvm-readobj -r %t.x86_64.o | FileCheck %s --check-prefix=X86-LLVM
+# RUN: llvm-readelf -r %t.x86_64.o | FileCheck %s --check-prefix=X86-GNU
+# RUN: obj2yaml %t.x86_64.o | FileCheck %s --check-prefix=X86-YAML
+
+# X86-LLVM:      Section ({{.*}}) .rela.text {
+# X86-LLVM-NEXT:   0x7 R_X86_64_DLS_DISP32 .Ldls_got_load0 0x10
+# X86-LLVM-NEXT: }
+# X86-GNU: 0000000000000007 {{[0-9a-f]+}}00000035 R_X86_64_DLS_DISP32 {{0+}} .Ldls_got_load0 + 10
+# X86-YAML: Type: R_X86_64_DLS_DISP32
+
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_X86_64
+Sections:
+  - Name: .text
+    Type: SHT_PROGBITS
+    Flags: [ SHF_ALLOC, SHF_EXECINSTR ]
+    Size: 16
+  - Name: .rela.text
+    Type: SHT_RELA
+    Info: .text
+    Relocations:
+      - Offset: 0x7
+        Symbol: .Ldls_got_load0
+        Type:   R_X86_64_DLS_DISP32
+        Addend: 0x10
+Symbols:
+  - Name:    .Ldls_got_load0
+    Section: .text
+    Value:   0x0

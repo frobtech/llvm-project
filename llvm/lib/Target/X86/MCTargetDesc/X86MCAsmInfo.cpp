@@ -20,6 +20,7 @@ using namespace llvm;
 
 constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> AtSpecifierDefs[] = {
     {{"ABS8"}, X86::S_ABS8},
+    {{"DLS"}, X86::S_DLS},
     {{"DTPOFF"}, X86::S_DTPOFF},
     {{"DTPREL"}, X86::S_DTPREL},
     {{"GOT"}, X86::S_GOT},

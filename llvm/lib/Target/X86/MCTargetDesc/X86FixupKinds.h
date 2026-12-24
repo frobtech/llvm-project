@@ -32,6 +32,9 @@ enum Fixups {
                                              // runtime.
   reloc_signed_4byte_relax,                  // like reloc_signed_4byte, but
                                              // in a relaxable instruction.
+  reloc_dls_disp32,                          // 32-bit signed displacement in a
+                                             // 64-bit base-register memory op
+                                             // marked with @DLS.
   reloc_global_offset_table,                 // 32-bit, relative to the start
                                              // of the instruction. Used only
                                              // for _GLOBAL_OFFSET_TABLE_.

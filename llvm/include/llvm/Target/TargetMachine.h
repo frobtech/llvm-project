@@ -325,6 +325,7 @@ public:
 
   bool isPositionIndependent() const;
 
+  bool mayUseDls(const GlobalValue *GV) const;
   bool shouldUseDls(const GlobalValue *GV) const;
 
   bool shouldAssumeDSOLocal(const GlobalValue *GV) const;

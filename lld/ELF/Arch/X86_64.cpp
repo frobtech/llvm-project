@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "DlsRelax.h"
 #include "OutputSections.h"
 #include "RelocScan.h"
 #include "Relocations.h"
@@ -55,6 +56,7 @@ public:
   void applyBranchToBranchOpt() const override;
   void scanSectionImpl(InputSection &sec, ArrayRef<Elf_Rela> rels,
                        unsigned shard) override;
+  const DlsRelaxHooks *getDlsRelaxHooks() const override;
 
 private:
   void relaxTlsGdToLe(uint8_t *loc, const Relocation &rel, uint64_t val) const;
@@ -748,6 +750,9 @@ void X86_64::scanSectionImpl(InputSection &sec, ArrayRef<Elf_Rela> rels,
       continue;
 
       // Misc relocations:
+    case R_X86_64_DLS_DISP32:
+      sec.addReloc({R_DLS_RELAX, type, offset, addend, &sym});
+      continue;
     case R_X86_64_SIZE32:
     case R_X86_64_SIZE64:
       expr = R_SIZE;
@@ -1167,6 +1172,7 @@ int64_t X86_64::getImplicitAddend(const uint8_t *buf, RelType type) const {
   case R_X86_64_REX_GOTPCRELX:
   case R_X86_64_CODE_4_GOTPCRELX:
   case R_X86_64_PC32:
+  case R_X86_64_DLS_DISP32:
   case R_X86_64_GOTTPOFF:
   case R_X86_64_CODE_4_GOTTPOFF:
   case R_X86_64_CODE_6_GOTTPOFF:
@@ -1508,6 +1514,875 @@ void X86_64::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     applyJumpInstrMod(buf + aux->jumpInstrMod.offset,
                       aux->jumpInstrMod.original, aux->jumpInstrMod.size);
   }
+  if (ctx.dlsRelax)
+    applyDlsRelaxations(ctx, sec, buf);
+}
+
+//===----------------------------------------------------------------------===//
+// x86-64 Dynamically Linked Storage (DLS) GOT Relaxation
+//
+// The compiler pairs each eligible 64-bit RIP-relative GOT load
+// (`movq sym@GOTPCREL(%rip), %rPtr`, REX or APX REX2) with a local `.L` marker
+// label (e.g., `.Ldls_got_load*`) at the load's start address, and tags
+// dependent `[%rPtr + disp32]` memory/LEA operands with `R_X86_64_DLS_DISP32`
+// pointing to that marker plus the field byte offset.
+//
+// Because x86-64 `disp32` is signed 32-bit, `anchorMaxSpan` is `INT32_MAX`
+// (2 GiB - 1) and `anchorBias` is 0. Each group is rewritten in one of three
+// modes determined by the target-independent `DlsRelax` driver:
+//   - UnrelaxedGot: keeps `GOT[target]` (`delta = 0`) and writes each
+//     dependent `disp32` with its original addend.
+//   - DlsAnchor: redirects the root GOT load to a shared `GOT[anchor_k]` slot
+//     with `delta = off(target) - off(anchor_k)`, patches each dependent
+//     `disp32` with `addend + delta`, and folds an adjacent zero-delta
+//     self-`lea 0(%rPtr), %rPtr` into a 7- or 8-byte NOP.
+//   - NonDlsZeroGot: eliminates the GOT slot for non-SHF_DLS (or `-z nodls`)
+//     definitions. When every dependent instruction is contiguous after the GOT
+//     load, has no SIB byte, does not clobber `%rPtr` mid-chain, and reaches
+//     `targetVA + addend` within `int32_t` of `nextIP`, primary folding NOPs
+//     the GOT load and rewrites each dependent `[%rPtr + disp32]` in-place to
+//     `[%rip + ripDisp]`. Otherwise, the secondary fallback rewrites the root
+//     `movq` (`0x8b`) to `leaq target(%rip), %rPtr` (`0x8d`) and patches the
+//     dependent `disp32` fields with their original addends (`delta = 0`).
+//===----------------------------------------------------------------------===//
+
+namespace {
+// Returns true for x86-64 RIP-relative GOT load relocation types that can
+// serve as the root of a DLS relaxation group (including APX REX2).
+bool isX86GotLoadRelType(RelType type) {
+  return type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX ||
+         type == R_X86_64_REX_GOTPCRELX || type == R_X86_64_CODE_4_GOTPCRELX;
+}
+
+// Decoded layout of a single dependent instruction parsed strictly forward from
+// a known instruction boundary, used to compute `nextIP` (`insnEnd`) and
+// validate or rewrite the instruction in place.
+struct X86KnownDepInsn {
+  uint64_t insnStart = 0;
+  uint64_t insnEnd = 0;
+  uint64_t rexOff = UINT64_MAX;
+  uint8_t rex = 0;
+  uint8_t opcode = 0;
+  uint8_t modRm = 0;
+  bool isTwoByte0F = false;
+  bool has66 = false;
+  bool hasSib24 = false;
+  unsigned immBytes = 0;
+};
+
+// Patch parameters for one dependent instruction under primary direct
+// RIP-relative folding: the signed 32-bit displacement relative to `nextIP`,
+// and the REX byte offset whose `REX.B` bit (bit 0) must be cleared when
+// rewriting `[r8..r15 + disp32]` to `[%rip + disp32]` (or `UINT64_MAX`).
+struct X86RipFoldDepInfo {
+  int64_t ripDisp = 0;
+  uint64_t rexClearOff = UINT64_MAX;
+};
+
+// Return true and populate `immBytes` when `(isTwoByte0F, opcode, modRm)` is a
+// recognized x86-64 ModRM instruction whose trailing immediate size is known.
+static bool getX86ModRMImmBytes(bool isTwoByte0F, uint8_t opcode, uint8_t modRm,
+                                bool has66, uint8_t rex, unsigned &immBytes) {
+  auto imm16Or32 = [&]() -> unsigned {
+    return (has66 && !(rex & 0x08u)) ? 2 : 4;
+  };
+  if (!isTwoByte0F) {
+    switch (opcode) {
+    case 0x00u:
+    case 0x01u:
+    case 0x02u:
+    case 0x03u:
+    case 0x08u:
+    case 0x09u:
+    case 0x0au:
+    case 0x0bu:
+    case 0x10u:
+    case 0x11u:
+    case 0x12u:
+    case 0x13u:
+    case 0x18u:
+    case 0x19u:
+    case 0x1au:
+    case 0x1bu:
+    case 0x20u:
+    case 0x21u:
+    case 0x22u:
+    case 0x23u:
+    case 0x28u:
+    case 0x29u:
+    case 0x2au:
+    case 0x2bu:
+    case 0x30u:
+    case 0x31u:
+    case 0x32u:
+    case 0x33u:
+    case 0x38u:
+    case 0x39u:
+    case 0x3au:
+    case 0x3bu:
+    case 0x63u:
+    case 0x84u:
+    case 0x85u:
+    case 0x86u:
+    case 0x87u:
+    case 0x88u:
+    case 0x89u:
+    case 0x8au:
+    case 0x8bu:
+    case 0x8du:
+    case 0x8fu:
+    case 0xd0u:
+    case 0xd1u:
+    case 0xd2u:
+    case 0xd3u:
+    case 0xfeu:
+    case 0xffu:
+      immBytes = 0;
+      return true;
+    case 0x6bu:
+    case 0x80u:
+    case 0x83u:
+    case 0xc0u:
+    case 0xc1u:
+      immBytes = 1;
+      return true;
+    case 0xc6u:
+      if ((modRm & 0x38u) != 0)
+        return false;
+      immBytes = 1;
+      return true;
+    case 0x69u:
+    case 0x81u:
+      immBytes = imm16Or32();
+      return true;
+    case 0xc7u:
+      if ((modRm & 0x38u) != 0)
+        return false;
+      immBytes = imm16Or32();
+      return true;
+    case 0xf6u:
+      immBytes = ((modRm & 0x38u) <= 0x08u) ? 1 : 0;
+      return true;
+    case 0xf7u:
+      immBytes = ((modRm & 0x38u) <= 0x08u) ? imm16Or32() : 0;
+      return true;
+    default:
+      return false;
+    }
+  }
+  switch (opcode) {
+  case 0x10u:
+  case 0x11u:
+  case 0x28u:
+  case 0x29u:
+  case 0x40u:
+  case 0x41u:
+  case 0x42u:
+  case 0x43u:
+  case 0x44u:
+  case 0x45u:
+  case 0x46u:
+  case 0x47u:
+  case 0x48u:
+  case 0x49u:
+  case 0x4au:
+  case 0x4bu:
+  case 0x4cu:
+  case 0x4du:
+  case 0x4eu:
+  case 0x4fu:
+  case 0x6fu:
+  case 0x7eu:
+  case 0x7fu:
+  case 0x90u:
+  case 0x91u:
+  case 0x92u:
+  case 0x93u:
+  case 0x94u:
+  case 0x95u:
+  case 0x96u:
+  case 0x97u:
+  case 0x98u:
+  case 0x99u:
+  case 0x9au:
+  case 0x9bu:
+  case 0x9cu:
+  case 0x9du:
+  case 0x9eu:
+  case 0x9fu:
+  case 0xa3u:
+  case 0xabu:
+  case 0xafu:
+  case 0xb3u:
+  case 0xb6u:
+  case 0xb7u:
+  case 0xbbu:
+  case 0xbcu:
+  case 0xbdu:
+  case 0xbeu:
+  case 0xbfu:
+  case 0xc0u:
+  case 0xc1u:
+  case 0xd6u:
+    immBytes = 0;
+    return true;
+  case 0xbau:
+    immBytes = 1;
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Forward-validate contiguous dependent instructions starting immediately after
+// the GOT load. When decoding from `knownStart` lands on `expectedDispOff`
+// with a valid ModRM instruction, diagnose non-`[base + disp32]` forms, base
+// register mismatches against `rPtr`, and SIB forms using `rPtr` as the index
+// register (while keeping valid indexed `[rPtr + idx*scale + disp32]` forms
+// where `idx != rPtr` eligible for anchor sharing and secondary `lea`).
+static void validateX86ContiguousDeps(Ctx &ctx, DlsGroupTree &tree,
+                                      ArrayRef<uint8_t> data,
+                                      ArrayRef<Relocation> relocs) {
+  if (!tree.valid)
+    return;
+  const DlsLoadNode &load = tree.loads[0];
+  if (load.rPtr >= 16)
+    return;
+  uint64_t knownStart = load.labelOff + load.loadInsnLen;
+  for (const DlsDepUse &dep : load.deps) {
+    uint64_t expectedDispOff = relocs[dep.relocIdx].offset;
+    if (expectedDispOff < knownStart)
+      continue;
+    if (expectedDispOff == knownStart || expectedDispOff + 4 > data.size())
+      break;
+    uint64_t pos = knownStart;
+    bool has66 = false;
+    for (unsigned pfxCount = 0; pfxCount < 4 && pos < expectedDispOff;
+         ++pfxCount) {
+      uint8_t b = data[pos];
+      if (b == 0x66u) {
+        has66 = true;
+        ++pos;
+      } else if (b == 0xf0u || b == 0xf2u || b == 0xf3u) {
+        ++pos;
+      } else {
+        break;
+      }
+    }
+    uint8_t rex = 0;
+    if (pos < expectedDispOff && (data[pos] & 0xf0u) == 0x40u)
+      rex = data[pos++];
+    if (pos >= expectedDispOff)
+      break;
+    bool isTwoByte0F = false;
+    uint8_t opcode = 0;
+    if (data[pos] == 0x0fu) {
+      if (pos + 1 >= expectedDispOff)
+        break;
+      isTwoByte0F = true;
+      opcode = data[pos + 1];
+      pos += 2;
+    } else {
+      opcode = data[pos++];
+    }
+    if (pos >= expectedDispOff)
+      break;
+    uint8_t modRm = data[pos++];
+    unsigned immBytes = 0;
+    if (!getX86ModRMImmBytes(isTwoByte0F, opcode, modRm, has66, rex, immBytes))
+      break;
+    uint8_t mod = (modRm >> 6) & 3u;
+    uint8_t rm = modRm & 7u;
+    if (mod == 3u)
+      break;
+    bool hasSib = false;
+    uint8_t sib = 0;
+    if (rm == 4u) {
+      if (pos >= expectedDispOff)
+        break;
+      sib = data[pos++];
+      hasSib = true;
+    }
+    if (pos != expectedDispOff)
+      break;
+
+    if (mod != 2u) {
+      Err(ctx) << tree.sec->getLocation(expectedDispOff)
+               << ": R_X86_64_DLS_DISP32 requires a [base + disp32] memory "
+                  "operand";
+      tree.valid = false;
+      break;
+    }
+    uint8_t baseReg = (hasSib ? (sib & 7u) : rm) | ((rex & 0x01u) ? 8u : 0u);
+    if (baseReg != load.rPtr) {
+      Err(ctx) << tree.sec->getLocation(expectedDispOff)
+               << ": R_X86_64_DLS_DISP32 base register does not match GOT "
+                  "load destination";
+      tree.valid = false;
+      break;
+    }
+    if (hasSib) {
+      uint8_t indexReg = ((sib >> 3) & 7u) | ((rex & 0x02u) ? 8u : 0u);
+      // SIB.index == 4 with REX.X == 0 encodes no index register.
+      if (indexReg != 4u && indexReg == load.rPtr) {
+        Err(ctx) << tree.sec->getLocation(expectedDispOff)
+                 << ": R_X86_64_DLS_DISP32 cannot use the GOT load "
+                    "destination as a SIB index register";
+        tree.valid = false;
+        break;
+      }
+    }
+    if (expectedDispOff + 4 + immBytes > data.size())
+      break;
+    knownStart = expectedDispOff + 4 + immBytes;
+  }
+}
+
+// Decode an x86-64 dependent instruction strictly forward from a known
+// instruction start boundary `insnStart`, verifying that its 32-bit memory
+// displacement field begins at `expectedDispOff` and uses `rPtr` as base.
+// Never inspects bytes prior to `insnStart` because backwards decoding is
+// ambiguous on variable-length x86-64 encodings.
+bool decodeX86KnownDepInsn(ArrayRef<uint8_t> data, uint64_t insnStart,
+                           uint64_t expectedDispOff, uint8_t rPtr,
+                           X86KnownDepInsn &out) {
+  if (rPtr >= 16 || insnStart >= expectedDispOff ||
+      expectedDispOff + 4 > data.size())
+    return false;
+
+  out = {};
+  out.insnStart = insnStart;
+  uint64_t pos = insnStart;
+
+  // Consume at most 4 legacy operand-size / repeat prefixes {0x66, 0xf2, 0xf3}
+  // (which also serve as mandatory prefixes for SSE/SSE2 instructions).
+  // Segment overrides (0x26/0x2e/0x36/0x3e/0x64/0x65), address-size override
+  // (0x67), LOCK (0xf0), and VEX/EVEX/REX2 prefixes are intentionally declined
+  // so they never fold to `(%rip)`.
+  for (unsigned pfxCount = 0; pfxCount < 4 && pos < expectedDispOff;
+       ++pfxCount) {
+    uint8_t b = data[pos];
+    if (b == 0x66u) {
+      out.has66 = true;
+      ++pos;
+    } else if (b == 0xf2u || b == 0xf3u) {
+      ++pos;
+    } else {
+      break;
+    }
+  }
+
+  // Optional REX prefix (0x40..0x4f): bit 3 = W (64-bit operand size),
+  // bit 2 = R (ModRM.reg[3]), bit 1 = X (SIB.index[3]), bit 0 = B (rm/base[3]).
+  if (pos < expectedDispOff && (data[pos] & 0xf0u) == 0x40u) {
+    out.rexOff = pos;
+    out.rex = data[pos++];
+  }
+  // Reject REX.X != 0, which selects an extended scaled index register.
+  if (out.rex & 0x02u)
+    return false;
+
+  // Opcode: 1-byte map or 2-byte `0x0f` escape map.
+  if (pos >= expectedDispOff)
+    return false;
+  if (data[pos] == 0x0fu) {
+    if (pos + 1 >= expectedDispOff)
+      return false;
+    out.isTwoByte0F = true;
+    out.opcode = data[pos + 1];
+    pos += 2;
+  } else {
+    out.opcode = data[pos++];
+  }
+
+  // ModRM byte (`[mod:2 | reg:3 | rm:3]`): require `mod == 2` (`0x80`), which
+  // selects `[base + disp32]` addressing.
+  if (pos >= expectedDispOff)
+    return false;
+  out.modRm = data[pos++];
+  if ((out.modRm & 0xc0u) != 0x80u)
+    return false;
+
+  // `rm == 4` introduces a SIB byte (`[scale:2 | index:3 | base:3]`). Only
+  // `0x24` (`scale=0, index=4 [none], base=4 [rsp/r12]`) is accepted; any
+  // indexed form is rejected. Note that `canFoldPrimary` separately rejects
+  // `hasSib24` because dropping the SIB byte would shrink the instruction,
+  // while `applyGotOrAnchorGroup` allows it to NOP-fold 8-byte self-`lea`s.
+  if ((out.modRm & 7u) == 4u) {
+    if (pos >= expectedDispOff || data[pos] != 0x24u)
+      return false;
+    out.hasSib24 = true;
+    ++pos;
+  }
+
+  // Forward cursor must land on `expectedDispOff` exactly; if any intervening
+  // instruction or unconsumed prefix preceded `expectedDispOff`, `pos` will
+  // not match.
+  if (pos != expectedDispOff)
+    return false;
+
+  // Reconstruct the 4-bit base register from `ModRM.rm` and `REX.B`.
+  uint8_t baseReg = (out.modRm & 7u) | ((out.rex & 0x01u) ? 8u : 0u);
+  if (baseReg != rPtr)
+    return false;
+
+  // Classify the opcode to validate register usage and determine the trailing
+  // immediate size (`immBytes`). Knowing `immBytes` is mandatory both to
+  // compute `insnEnd` (`nextIP` for `S + A - nextIP` RIP-relative folding) and
+  // to advance `knownStart` cleanly to the next adjacent instruction.
+  uint8_t regField = ((out.modRm >> 3) & 7u) | ((out.rex & 0x04u) ? 8u : 0u);
+  if (!out.isTwoByte0F) {
+    switch (out.opcode) {
+    case 0x8au: // movb m8, r8
+    case 0x8bu: // mov m, r
+    case 0x8du: // lea m, r
+    case 0x63u: // movsxd m32, r64
+      out.immBytes = 0;
+      break;
+    case 0x88u: // movb r8, m8
+      // Reject stores whose source register aliases `rPtr`, because primary
+      // RIP-folding NOPs the GOT load. Without a REX prefix, `regField` 4..7
+      // encode high-byte registers AH/CH/DH/BH aliasing RAX/RCX/RDX/RBX.
+      if (regField == rPtr ||
+          (!out.rex && regField >= 4 && (regField & 3u) == rPtr))
+        return false;
+      out.immBytes = 0;
+      break;
+    case 0x89u: // mov r, m
+      // Reject storing `rPtr` itself for the same reason as `0x88` above.
+      if (regField == rPtr)
+        return false;
+      out.immBytes = 0;
+      break;
+    case 0xc6u: // movb $imm8, m8 (/0)
+      if ((out.modRm & 0x38u) != 0)
+        return false;
+      out.immBytes = 1;
+      break;
+    case 0xc7u: // movw/l/q $imm16/32, m (/0)
+      if ((out.modRm & 0x38u) != 0)
+        return false;
+      // `0x66` selects a 16-bit immediate unless `REX.W` (bit 3) overrides it
+      // to 64-bit operand size with a sign-extended 32-bit immediate.
+      out.immBytes = (out.has66 && !(out.rex & 0x08u)) ? 2 : 4;
+      break;
+    case 0x80u: // ALU m8, imm8
+    case 0x83u: // ALU m, imm8
+      out.immBytes = 1;
+      break;
+    case 0x81u: // ALU m, imm16/32
+      // Same `0x66` vs. `REX.W` immediate-width rule as `0xc7`.
+      out.immBytes = (out.has66 && !(out.rex & 0x08u)) ? 2 : 4;
+      break;
+    default:
+      return false;
+    }
+  } else {
+    switch (out.opcode) {
+    case 0xb6u: // movzbl
+    case 0xb7u: // movzwl
+    case 0xbeu: // movsbl
+    case 0xbfu: // movswl
+    case 0x10u: // movups/movss/movupd/movsd load (XMM dst)
+    case 0x11u: // movups/movss/movupd/movsd store (XMM src, never GPR rPtr)
+    case 0x28u: // movaps/movapd load (XMM dst)
+    case 0x29u: // movaps/movapd store (XMM src, never GPR rPtr)
+    case 0x6fu: // movdqa/movdqu load (XMM dst)
+    case 0x7fu: // movdqa/movdqu store (XMM src, never GPR rPtr)
+    case 0x7eu: // movd/movq load or store (XMM reg, never GPR rPtr)
+    case 0xd6u: // movq store (XMM src, never GPR rPtr)
+      out.immBytes = 0;
+      break;
+    default:
+      return false;
+    }
+  }
+
+  if (expectedDispOff + 4 + out.immBytes > data.size())
+    return false;
+  out.insnEnd = expectedDispOff + 4 + out.immBytes;
+  return true;
+}
+
+class X86_64DlsRelaxHooks final : public DlsRelaxHooks {
+public:
+  // Signed 32-bit `disp32` gives a maximum positive anchor span of INT32_MAX
+  // (2 GiB - 1) with zero anchor bias (`anchorBias = 0`).
+  X86_64DlsRelaxHooks() { anchorMaxSpan = uint64_t(INT32_MAX); }
+
+  // Discover all DLS relaxation groups in `sec` by scanning
+  // `R_X86_64_DLS_DISP32` (`R_DLS_RELAX`) relocations, validating each
+  // referenced local marker symbol's root 64-bit GOT load instruction, and
+  // binding dependent uses in ascending offset order.
+  void buildSectionGroups(Ctx &ctx, InputSection &sec, size_t secIdx,
+                          DlsRelaxState &state) const override {
+    MutableArrayRef<Relocation> relocs = sec.relocs();
+    ArrayRef<uint8_t> data = sec.content();
+
+    // Map relocation offsets of all x86-64 GOT-load relocations in `sec` so we
+    // can match each marker symbol to its root GOT load in O(1).
+    DenseMap<uint64_t, size_t> gotRelAtOff;
+    for (size_t i = 0, e = relocs.size(); i != e; ++i)
+      if (isX86GotLoadRelType(relocs[i].type))
+        gotRelAtOff.try_emplace(relocs[i].offset, i);
+
+    // Maps marker section offset -> index in `state.trees`, or `UINT32_MAX` if
+    // the root instruction at that marker already failed validation (preventing
+    // duplicate diagnostics for subsequent dependents of the same marker).
+    DenseMap<uint64_t, uint32_t> treeAtLabel;
+    for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+      Relocation &dep = relocs[i];
+      if (dep.expr != R_DLS_RELAX)
+        continue;
+      // Mark as `R_NONE` so generic `relocateAlloc` leaves patching to
+      // `applyDlsRelaxations`.
+      dep.expr = R_NONE;
+
+      if (!ctx.arg.is64) {
+        Err(ctx) << sec.getLocation(dep.offset)
+                 << ": R_X86_64_DLS_DISP32 is not supported in ILP32";
+        continue;
+      }
+      if (dep.offset + 4 > data.size()) {
+        Err(ctx) << sec.getLocation(dep.offset)
+                 << ": R_X86_64_DLS_DISP32 offset is out of bounds";
+        continue;
+      }
+      auto *marker = dyn_cast_or_null<Defined>(dep.sym);
+      if (!marker || !marker->isLocal() || marker->isSection() ||
+          marker->section != &sec) {
+        Err(ctx) << sec.getLocation(dep.offset)
+                 << ": R_X86_64_DLS_DISP32 must reference a local marker "
+                    "symbol in the same section";
+        continue;
+      }
+      if (!isInt<32>(dep.addend)) {
+        Err(ctx) << sec.getLocation(dep.offset)
+                 << ": R_X86_64_DLS_DISP32 addend out of range: " << dep.addend;
+        if (auto tIt = treeAtLabel.find(marker->value);
+            tIt != treeAtLabel.end() && tIt->second != UINT32_MAX)
+          state.trees[tIt->second].valid = false;
+        continue;
+      }
+
+      uint64_t labelOff = marker->value;
+      auto [it, inserted] = treeAtLabel.try_emplace(labelOff, 0);
+      if (inserted) {
+        // Allow optional legacy alignment padding prefixes (0x2e CS, 0x3e DS,
+        // 0x66 operand-size, e.g. from -mbranches-within-32B-boundaries) before
+        // the GOT load, degrading padded roots gracefully to unrelaxed GOT
+        // accesses so padding bytes and instruction boundaries stay intact.
+        uint64_t pfxSkip = 0;
+        while (labelOff + pfxSkip < data.size() && pfxSkip < 8 &&
+               (data[labelOff + pfxSkip] == 0x2eu ||
+                data[labelOff + pfxSkip] == 0x3eu ||
+                data[labelOff + pfxSkip] == 0x66u))
+          ++pfxSkip;
+        uint64_t coreOff = labelOff + pfxSkip;
+
+        // Validate and decode the root 64-bit RIP-relative GOT load:
+        //   - Legacy REX (7 bytes): `48|4c 8b ModRM disp32`, where
+        //     `(rex & 0xfb) == 0x48` checks REX.W=1, X=0, B=0 (allowing R) and
+        //     `(modRm & 0xc7) == 0x05` checks `mod=0, rm=5` (`[%rip+disp32]`).
+        //   - APX REX2 (8 bytes): `d5 payload 8b ModRM disp32`, where
+        //     `(rex2 & 0xbb) == 0x08` checks M0=0, W=1, X4=B4=X3=B3=0 while
+        //     allowing R4 (bit 6) and R3 (bit 2) to address r0..r31.
+        uint8_t insnLen = 0;
+        uint8_t rPtr = 0;
+        uint64_t relOff = 0;
+        if (coreOff + 7 <= data.size() && (data[coreOff] & 0xfbu) == 0x48u &&
+            data[coreOff + 1] == 0x8bu &&
+            (data[coreOff + 2] & 0xc7u) == 0x05u &&
+            gotRelAtOff.contains(coreOff + 3)) {
+          insnLen = static_cast<uint8_t>(pfxSkip + 7);
+          uint8_t rex = data[coreOff];
+          uint8_t modRm = data[coreOff + 2];
+          rPtr = ((modRm >> 3) & 7u) | ((rex & 0x04u) ? 8u : 0u);
+          relOff = coreOff + 3;
+        } else if (coreOff + 8 <= data.size() && data[coreOff] == 0xd5u &&
+                   (data[coreOff + 1] & 0xbbu) == 0x08u &&
+                   data[coreOff + 2] == 0x8bu &&
+                   (data[coreOff + 3] & 0xc7u) == 0x05u &&
+                   gotRelAtOff.contains(coreOff + 4)) {
+          insnLen = static_cast<uint8_t>(pfxSkip + 8);
+          uint8_t rex2 = data[coreOff + 1];
+          uint8_t modRm = data[coreOff + 3];
+          rPtr = ((modRm >> 3) & 7u) | ((rex2 & 0x04u) ? 8u : 0u) |
+                 ((rex2 & 0x40u) ? 16u : 0u);
+          relOff = coreOff + 4;
+        } else {
+          Err(ctx) << sec.getLocation(dep.offset)
+                   << ": R_X86_64_DLS_DISP32 target '" << marker
+                   << "' is not a valid 64-bit GOT load instruction";
+          it->second = UINT32_MAX;
+          continue;
+        }
+
+        size_t gotIdx = gotRelAtOff.lookup(relOff);
+        const Relocation &gotRel = relocs[gotIdx];
+        uint32_t treeIdx = state.trees.size();
+        it->second = treeIdx;
+
+        DlsGroupTree tree;
+        tree.sec = &sec;
+        tree.secOrderIdx = secIdx;
+        tree.rootRelocIdx = gotIdx;
+        tree.origRootExpr = gotRel.expr;
+        tree.target = gotRel.sym;
+        // Compensate for the standard x86-64 PC-relative `-4` relocation bias
+        // so `gotAddend == 0` identifies an unoffset GOT slot lookup.
+        tree.gotAddend = gotRel.addend + 4;
+        tree.gotSym = gotRel.sym;
+        if (pfxSkip != 0)
+          tree.eligible = false;
+
+        DlsLoadNode load;
+        load.labelOff = labelOff;
+        load.loadRelocIdx = gotIdx;
+        load.origLoadExpr = gotRel.expr;
+        load.loadInsnLen = insnLen;
+        load.rPtr = rPtr;
+        tree.loads.push_back(std::move(load));
+
+        state.trees.push_back(std::move(tree));
+        state.secTrees[&sec].push_back(treeIdx);
+      }
+
+      if (it->second == UINT32_MAX)
+        continue;
+      DlsGroupTree &tree = state.trees[it->second];
+      tree.loads[0].deps.push_back({i, dep.type, dep.addend, 0});
+    }
+
+    // Sort each group's dependent uses by ascending relocation offset so
+    // forward sequential instruction decoding in contiguous validation,
+    // `canFoldPrimary`, and `applyGotOrAnchorGroup` visits instructions in
+    // strict address order.
+    if (auto secIt = state.secTrees.find(&sec); secIt != state.secTrees.end()) {
+      for (uint32_t treeIdx : secIt->second) {
+        DlsGroupTree &tree = state.trees[treeIdx];
+        llvm::sort(
+            tree.loads[0].deps, [&](const DlsDepUse &a, const DlsDepUse &b) {
+              return relocs[a.relocIdx].offset < relocs[b.relocIdx].offset;
+            });
+        validateX86ContiguousDeps(ctx, tree, data, relocs);
+      }
+    }
+  }
+
+  // Pre-layout check for non-DLS folding: every dependent addend must fit in
+  // signed 32-bit `disp32` so the secondary `lea` fallback (`delta = 0`) is
+  // representable once `targetVA` is within RIP-relative range.
+  bool canStaticallyFoldNonDls(const DlsGroupTree &tree) const override {
+    for (const DlsLoadNode &load : tree.loads)
+      for (const DlsDepUse &dep : load.deps)
+        if (!isInt<32>(dep.addend))
+          return false;
+    return true;
+  }
+
+  // Check whether `dep.addend + delta` fits in a signed 32-bit `disp32`
+  // without signed 64-bit overflow.
+  bool canDepUseDlsDelta(const DlsDepUse &dep, int64_t delta) const override {
+    int64_t finalOff = 0;
+    if (llvm::AddOverflow(dep.addend, delta, finalOff))
+      return false;
+    return isInt<32>(finalOff);
+  }
+
+  // Check whether `tree` can use primary direct RIP-relative folding: NOP the
+  // root GOT load and rewrite each dependent `[%rPtr + disp32]` instruction
+  // in-place to `[%rip + ripDisp]`. When `x86Out` is non-null, populates the
+  // per-dependent RIP displacements and optional REX.B clear offsets.
+  bool
+  canFoldPrimary(const DlsGroupTree &tree, uint64_t secAddr, uint64_t targetVA,
+                 SmallVectorImpl<X86RipFoldDepInfo> *x86Out = nullptr) const {
+    ArrayRef<uint8_t> data = tree.sec->content();
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    const DlsLoadNode &load = tree.loads[0];
+    // APX registers r16..r31 require REX2/EVEX and are not handled by the
+    // legacy/REX in-place ModRM rewriter.
+    if (load.deps.empty() || load.rPtr >= 16)
+      return false;
+    uint64_t knownStart = load.labelOff + load.loadInsnLen;
+    for (size_t idx = 0, e = load.deps.size(); idx != e; ++idx) {
+      const DlsDepUse &dep = load.deps[idx];
+      const Relocation &depRel = relocs[dep.relocIdx];
+      X86KnownDepInsn dec;
+      // Reject non-contiguous instructions and SIB-encoded operands (e.g. r12
+      // base with `0x24`), since `[%rip + disp32]` uses no SIB byte and
+      // removing it would change instruction length.
+      if (!decodeX86KnownDepInsn(data, knownStart, depRel.offset, load.rPtr,
+                                 dec) ||
+          dec.hasSib24)
+        return false;
+      // If more dependent uses follow, ensure this instruction does not
+      // overwrite `rPtr` (including unprefixed 8-bit `0x8a` writes to
+      // AH/CH/DH/BH aliasing RAX/RCX/RDX/RBX), which would invalidate the
+      // chain assumption for subsequent uses.
+      if (idx + 1 < e) {
+        bool writesGpr =
+            (!dec.isTwoByte0F &&
+             (dec.opcode == 0x8au || dec.opcode == 0x8bu ||
+              dec.opcode == 0x8du || dec.opcode == 0x63u)) ||
+            (dec.isTwoByte0F && (dec.opcode == 0xb6u || dec.opcode == 0xb7u ||
+                                 dec.opcode == 0xbeu || dec.opcode == 0xbfu));
+        if (writesGpr) {
+          uint8_t rd = ((dec.modRm >> 3) & 7u) | ((dec.rex & 0x04u) ? 8u : 0u);
+          if (rd == load.rPtr || (!dec.rex && dec.opcode == 0x8au && rd >= 4 &&
+                                  (rd & 3u) == load.rPtr))
+            return false;
+        }
+      }
+      // RIP-relative displacement is computed relative to `nextIP` (`insnEnd`,
+      // immediately after any trailing immediate bytes).
+      uint64_t targetAddr = targetVA + static_cast<uint64_t>(dep.addend);
+      uint64_t nextIP = secAddr + dec.insnEnd;
+      int64_t ripDisp = static_cast<int64_t>(targetAddr - nextIP);
+      if (!isInt<32>(ripDisp))
+        return false;
+      if (x86Out)
+        x86Out->push_back(
+            {ripDisp, (dec.rex & 0x01u) ? dec.rexOff : UINT64_MAX});
+      knownStart = dec.insnEnd;
+    }
+    return true;
+  }
+
+  // Check whether `tree` can use the secondary `lea target(%rip), %rPtr`
+  // fallback: `targetVA` must be within signed 32-bit range of the end of the
+  // root GOT load (`gotRelOff + 4`, since `movq`/`leaq` have no immediate),
+  // and every dependent use must accept `delta = 0`.
+  bool canFoldSecondary(const DlsGroupTree &tree, uint64_t secAddr,
+                        uint64_t targetVA) const {
+    uint64_t gotRelOff = tree.sec->relocs()[tree.rootRelocIdx].offset;
+    uint64_t nextIP = secAddr + gotRelOff + 4;
+    int64_t leaDisp = static_cast<int64_t>(targetVA - nextIP);
+    if (!isInt<32>(leaDisp))
+      return false;
+    return canTreeUseDlsDelta(*this, tree, 0);
+  }
+
+  // A non-DLS group can avoid allocating a GOT slot if either primary direct
+  // RIP-relative folding or the secondary `lea` fallback is in range.
+  bool canFoldNonDlsGroup(Ctx &ctx, const DlsGroupTree &tree, uint64_t secAddr,
+                          uint64_t targetVA) const override {
+    return canFoldPrimary(tree, secAddr, targetVA) ||
+           canFoldSecondary(tree, secAddr, targetVA);
+  }
+
+  // Patch dependent `R_X86_64_DLS_DISP32` displacements with `addend + delta`
+  // for `UnrelaxedGot` (`delta = 0`), `DlsAnchor`, and `NonDlsZeroGot`
+  // secondary `lea` fallback groups. When relaxation is active (`DlsAnchor` or
+  // `NonDlsZeroGot`), also folds an adjacent zero-delta self-`lea 0(%rPtr),
+  // %rPtr` (emitted for escaping pointers) into a canonical 7- or 8-byte NOP.
+  void applyGotOrAnchorGroup(Ctx &ctx, const DlsGroupTree &tree,
+                             uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    ArrayRef<uint8_t> origData = tree.sec->content();
+    for (const DlsLoadNode &load : tree.loads) {
+      uint64_t knownStart = load.labelOff + load.loadInsnLen;
+      bool haveKnownStart = (tree.mode != DlsGroupMode::UnrelaxedGot &&
+                             ctx.arg.relax && ctx.arg.zDlsRelax);
+      for (const DlsDepUse &dep : load.deps) {
+        const Relocation &depRel = relocs[dep.relocIdx];
+        uint64_t depOff = depRel.offset;
+        uint8_t *loc = buf + depOff;
+        int64_t imm = 0;
+        if (llvm::AddOverflow(dep.addend, tree.delta, imm) || !isInt<32>(imm)) {
+          Err(ctx) << tree.sec->getLocation(depOff)
+                   << ": relocation R_X86_64_DLS_DISP32 out of range: " << imm;
+          haveKnownStart = false;
+          continue;
+        }
+        X86KnownDepInsn dec;
+        bool decoded =
+            haveKnownStart &&
+            decodeX86KnownDepInsn(origData, knownStart, depOff, load.rPtr, dec);
+        if (decoded)
+          knownStart = dec.insnEnd;
+        else
+          haveKnownStart = false;
+
+        // Fold `leaq 0(%rPtr), %rPtr` (64-bit REX with W=1, X=0, allowing R/B
+        // via `(rex & 0xfa) == 0x48`, opcode `0x8d`, `rd == rPtr`) to a
+        // matching-length multi-byte NOP (7 bytes without SIB, 8 bytes with
+        // `SIB=0x24` for `r12`).
+        if (decoded && imm == 0 && !dec.isTwoByte0F && !dec.has66 &&
+            (dec.rex & 0xfau) == 0x48u && dec.opcode == 0x8du) {
+          uint8_t rd = ((dec.modRm >> 3) & 7u) | ((dec.rex & 0x04u) ? 8u : 0u);
+          if (rd == load.rPtr) {
+            if (!dec.hasSib24 && dec.insnEnd - dec.insnStart == 7) {
+              memcpy(buf + dec.insnStart, "\x0f\x1f\x80\x00\x00\x00\x00", 7);
+              continue;
+            }
+            if (dec.hasSib24 && dec.insnEnd - dec.insnStart == 8) {
+              memcpy(buf + dec.insnStart, "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+                     8);
+              continue;
+            }
+          }
+        }
+        write32le(loc, imm);
+      }
+    }
+  }
+
+  // Rewrite a `NonDlsZeroGot` group in place: either apply primary direct
+  // RIP-relative folding (NOP-ing the GOT load and rewriting dependent
+  // ModRM/REX.B/disp32 fields), or fall back to rewriting the root `movq` into
+  // `leaq target(%rip), %rPtr` and patching dependent disp32s with `delta = 0`.
+  void applyNonDlsZeroGotGroup(Ctx &ctx, const DlsGroupTree &tree,
+                               uint64_t secAddr, uint8_t *buf) const override {
+    ArrayRef<Relocation> relocs = tree.sec->relocs();
+    uint64_t targetVA = tree.target->getVA(ctx, 0);
+    SmallVector<X86RipFoldDepInfo, 4> x86RipInfos;
+    bool usePrimary = canFoldPrimary(tree, secAddr, targetVA, &x86RipInfos);
+    if (!usePrimary && !canFoldSecondary(tree, secAddr, targetVA)) {
+      Err(ctx) << tree.sec->getLocation(relocs[tree.rootRelocIdx].offset)
+               << ": DLS non-DLS PC-relative relaxation out of range for '"
+               << tree.target << "'; link with -z nodls-relax";
+      return;
+    }
+    const DlsLoadNode &load = tree.loads[0];
+    uint64_t gotRelOff = relocs[tree.rootRelocIdx].offset;
+    uint64_t labelOff = load.labelOff;
+    if (usePrimary) {
+      // Replace the 7-byte (REX) or 8-byte (REX2) root `movq` with a
+      // matching-length canonical multi-byte NOP.
+      if (load.loadInsnLen == 7)
+        memcpy(buf + labelOff, "\x0f\x1f\x80\x00\x00\x00\x00", 7);
+      else
+        memcpy(buf + labelOff, "\x0f\x1f\x84\x00\x00\x00\x00\x00", 8);
+
+      // Rewrite each dependent `[%rPtr + disp32]` to `[%rip + ripDisp]`:
+      // keep `ModRM.reg` (`& 0x38`), set `mod=0, rm=5` (`| 0x05`), clear
+      // `REX.B` (bit 0) if the original base was r8..r15, and write `ripDisp`.
+      for (size_t idx = 0; idx != load.deps.size(); ++idx) {
+        uint64_t depOff = relocs[load.deps[idx].relocIdx].offset;
+        const X86RipFoldDepInfo &info = x86RipInfos[idx];
+        buf[depOff - 1] = (buf[depOff - 1] & 0x38u) | 0x05u;
+        if (info.rexClearOff != UINT64_MAX)
+          buf[info.rexClearOff] &= ~uint8_t(0x01u);
+        write32le(buf + depOff, info.ripDisp);
+      }
+    } else {
+      // Secondary fallback: rewrite `movq target@GOTPCREL(%rip), %rPtr`
+      // (`0x8b`) to `leaq target(%rip), %rPtr` (`0x8d`) and patch dependent
+      // disp32s with their original field offsets (`delta = 0`).
+      buf[gotRelOff - 2] = 0x8du;
+      uint64_t nextIP = secAddr + gotRelOff + 4;
+      int64_t leaDisp = static_cast<int64_t>(targetVA - nextIP);
+      write32le(buf + gotRelOff, leaDisp);
+      applyGotOrAnchorGroup(ctx, tree, buf);
+    }
+  }
+};
+} // namespace
+
+const DlsRelaxHooks *X86_64::getDlsRelaxHooks() const {
+  static const X86_64DlsRelaxHooks hooks;
+  return &hooks;
 }
 
 static std::optional<uint64_t> getControlTransferAddend(InputSection &is,

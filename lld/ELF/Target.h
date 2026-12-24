@@ -22,6 +22,7 @@
 namespace lld {
 namespace elf {
 class Defined;
+struct DlsRelaxHooks;
 class InputFile;
 class Symbol;
 template <class RelTy> struct Relocs;
@@ -117,6 +118,8 @@ public:
 
   // Do a linker relaxation pass and return true if we changed something.
   virtual bool relaxOnce(int pass) const { return false; }
+
+  virtual const DlsRelaxHooks *getDlsRelaxHooks() const { return nullptr; }
   // Relax CFI jump tables if implemented by target.
   virtual void relaxCFIJumpTables() const {}
   virtual bool synthesizeAlign(uint64_t &dot, InputSection *sec) {

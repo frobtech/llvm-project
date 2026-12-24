@@ -125,6 +125,7 @@ RISCV::RISCV(Ctx &ctx) : TargetInfo(ctx) {
   copyRel = R_RISCV_COPY;
   pltRel = R_RISCV_JUMP_SLOT;
   relativeRel = R_RISCV_RELATIVE;
+  dlsRelativeRel = R_RISCV_DLS_RELATIVE;
   iRelativeRel = R_RISCV_IRELATIVE;
   if (ctx.arg.is64) {
     symbolicRel = R_RISCV_64;
@@ -192,6 +193,7 @@ int64_t RISCV::getImplicitAddend(const uint8_t *buf, RelType type) const {
   case R_RISCV_TLS_TPREL64:
     return read64le(buf);
   case R_RISCV_RELATIVE:
+  case R_RISCV_DLS_RELATIVE:
   case R_RISCV_IRELATIVE:
     return ctx.arg.is64 ? read64le(buf) : read32le(buf);
   case R_RISCV_NONE:
@@ -759,11 +761,86 @@ static void tlsdescToLe(uint8_t *loc, const Relocation &rel, uint64_t val) {
   }
 }
 
+static bool isRiscvDiffReloc(RelType type) {
+  switch (type) {
+  case R_RISCV_ADD8:
+  case R_RISCV_ADD16:
+  case R_RISCV_ADD32:
+  case R_RISCV_ADD64:
+  case R_RISCV_SET6:
+  case R_RISCV_SET8:
+  case R_RISCV_SET16:
+  case R_RISCV_SET32:
+  case R_RISCV_SET_ULEB128:
+  case R_RISCV_SUB6:
+  case R_RISCV_SUB8:
+  case R_RISCV_SUB16:
+  case R_RISCV_SUB32:
+  case R_RISCV_SUB64:
+  case R_RISCV_SUB_ULEB128:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void RISCV::relocateAlloc(InputSection &sec, uint8_t *buf) const {
   uint64_t secAddr = sec.getOutputSection()->addr + sec.outSecOff;
   uint64_t tlsdescVal = 0;
   bool tlsdescRelax = false, isToLe = false;
   const ArrayRef<Relocation> relocs = sec.relocs();
+  if (!ctx.arg.relocatable) {
+    for (size_t i = 0, size = relocs.size(); i < size;) {
+      if (!isRiscvDiffReloc(relocs[i].type)) {
+        ++i;
+        continue;
+      }
+      size_t j = i + 1;
+      while (j < size && relocs[j].offset == relocs[i].offset &&
+             isRiscvDiffReloc(relocs[j].type))
+        ++j;
+      int dlsWeight = 0;
+      const Relocation *dlsRel = nullptr;
+      for (size_t k = i; k != j; ++k) {
+        const Relocation &r = relocs[k];
+        const bool isDls = r.sym && isDlsSymbol(*r.sym);
+        if (isDls && !dlsRel)
+          dlsRel = &r;
+        switch (r.type) {
+        case R_RISCV_SET6:
+        case R_RISCV_SET8:
+        case R_RISCV_SET16:
+        case R_RISCV_SET32:
+        case R_RISCV_SET_ULEB128:
+          dlsWeight = isDls ? 1 : 0;
+          break;
+        case R_RISCV_ADD8:
+        case R_RISCV_ADD16:
+        case R_RISCV_ADD32:
+        case R_RISCV_ADD64:
+          if (isDls)
+            ++dlsWeight;
+          break;
+        case R_RISCV_SUB6:
+        case R_RISCV_SUB8:
+        case R_RISCV_SUB16:
+        case R_RISCV_SUB32:
+        case R_RISCV_SUB64:
+        case R_RISCV_SUB_ULEB128:
+          if (isDls)
+            --dlsWeight;
+          break;
+        default:
+          break;
+        }
+      }
+      if (dlsWeight != 0 && dlsRel)
+        Err(ctx) << sec.getLocation(dlsRel->offset) << ": relocation "
+                 << dlsRel->type
+                 << " cannot refer to DLS symbol: " << dlsRel->sym;
+      i = j;
+    }
+  }
   for (size_t i = 0, size = relocs.size(); i != size; ++i) {
     const Relocation &rel = relocs[i];
     if (rel.expr == R_NONE) // See TargetInfo::relocateAlloc.
@@ -975,6 +1052,10 @@ static void relaxTlsLe(Ctx &ctx, const InputSection &sec, size_t i,
 
 static void relaxHi20Lo12(Ctx &ctx, const InputSection &sec, size_t i,
                           uint64_t loc, Relocation &r, uint32_t &remove) {
+  // The value of a DLS symbol is an offset in PT_DLS, not an address.
+  if (isDlsSymbol(*r.sym))
+    return;
+
   RelaxAux &aux = *sec.relaxAux();
 
   // Fold into use of x0+offset

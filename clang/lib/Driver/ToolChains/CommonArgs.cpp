@@ -1016,7 +1016,8 @@ void tools::addSeparateSectionFlags(const llvm::Triple &Triple,
 }
 
 bool tools::isDlsSupported(const llvm::Triple &Triple) {
-  return Triple.isOSBinFormatELF() && (Triple.isX86() || Triple.isAArch64());
+  return Triple.isOSBinFormatELF() &&
+         (Triple.isX86() || Triple.isAArch64() || Triple.isRISCV());
 }
 
 bool tools::isDlsEnabled(const llvm::Triple &Triple, const ArgList &Args,

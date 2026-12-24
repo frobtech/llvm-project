@@ -372,6 +372,16 @@ public:
 FunctionPass *createRISCVQCRelaxMarkingLegacyPass();
 void initializeRISCVQCRelaxMarkingLegacyPass(PassRegistry &);
 
+class RISCVDlsGotRelaxationPass
+    : public OptionalPassInfoMixin<RISCVDlsGotRelaxationPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+};
+
+FunctionPass *createRISCVDlsGotRelaxationLegacyPass();
+void initializeRISCVDlsGotRelaxationLegacyPass(PassRegistry &);
+
 void initializeRISCVAsmPrinterPass(PassRegistry &);
 
 } // namespace llvm

@@ -28,6 +28,7 @@ RISCV::Specifier RISCV::parseSpecifierName(StringRef name) {
       .Case("pcrel_hi", RISCV::S_PCREL_HI)
       .Case("got_pcrel_hi", RISCV::S_GOT_HI)
       .Case("tprel_lo", RISCV::S_TPREL_LO)
+      .Case("dls_lo", RISCV::S_DLS_LO)
       .Case("tprel_hi", ELF::R_RISCV_TPREL_HI20)
       .Case("tprel_add", ELF::R_RISCV_TPREL_ADD)
       .Case("tls_ie_pcrel_hi", ELF::R_RISCV_TLS_GOT_HI20)
@@ -60,6 +61,8 @@ StringRef RISCV::getSpecifierName(Specifier S) {
     return "got_pcrel_hi";
   case RISCV::S_TPREL_LO:
     return "tprel_lo";
+  case RISCV::S_DLS_LO:
+    return "dls_lo";
   case ELF::R_RISCV_TPREL_HI20:
     return "tprel_hi";
   case ELF::R_RISCV_TPREL_ADD:

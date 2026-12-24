@@ -126,6 +126,7 @@ static uint64_t getBits(uint64_t val, int start, int end) {
 AArch64::AArch64(Ctx &ctx) : TargetInfo(ctx) {
   copyRel = R_AARCH64_COPY;
   relativeRel = R_AARCH64_RELATIVE;
+  dlsRelativeRel = R_AARCH64_DLS_RELATIVE;
   iRelativeRel = R_AARCH64_IRELATIVE;
   iRelSymbolicRel = R_AARCH64_FUNCINIT64;
   gotRel = R_AARCH64_GLOB_DAT;
@@ -423,10 +424,12 @@ int64_t AArch64::getImplicitAddend(const uint8_t *buf, RelType type) const {
     return SignExtend64<16>(read16(ctx, buf));
   case R_AARCH64_ABS32:
   case R_AARCH64_PREL32:
+  case R_AARCH64_AUTH_DLS_RELATIVE:
     return SignExtend64<32>(read32(ctx, buf));
   case R_AARCH64_ABS64:
   case R_AARCH64_PREL64:
   case R_AARCH64_RELATIVE:
+  case R_AARCH64_DLS_RELATIVE:
   case R_AARCH64_IRELATIVE:
   case R_AARCH64_TLS_TPREL64:
     return read64(ctx, buf);
@@ -1057,7 +1060,8 @@ bool AArch64Relaxer::isLegalAdrpLdrRelaxationCandidate(
   // Check if the relocations reference the same symbol and
   // skip undefined, preemptible and STT_GNU_IFUNC symbols.
   if (!adrpRel.sym || adrpRel.sym != ldrRel.sym || !adrpRel.sym->isDefined() ||
-      adrpRel.sym->isPreemptible || adrpRel.sym->isGnuIFunc())
+      adrpRel.sym->isPreemptible || adrpRel.sym->isGnuIFunc() ||
+      isDlsSymbol(*adrpRel.sym))
     return false;
   // Check if the addends of the both relocations are zero.
   if (adrpRel.addend != 0 || ldrRel.addend != 0)
@@ -1461,7 +1465,10 @@ addTaggedSymbolReferences(Ctx &ctx, InputSection &sec,
     // STB_LOCAL symbols can't be referenced from outside the object file, and
     // thus don't need to be checked for references from other object files.
     if (sym.binding == STB_LOCAL) {
-      sym.setIsTagged(true);
+      if (isDlsSymbol(sym))
+        Err(ctx) << "DLS symbol '" << &sym << "' cannot be MTE-tagged";
+      else
+        sym.setIsTagged(true);
       continue;
     }
     ++referenceCount[&sym];
@@ -1537,7 +1544,10 @@ void elf::createTaggedSymbols(Ctx &ctx) {
   for (auto &[symbol, remainingTaggedRefs] : taggedSymbolReferenceCount) {
     assert(remainingTaggedRefs == 0 &&
             "Symbol is defined as tagged more times than it's used");
-    symbol->setIsTagged(true);
+    if (isDlsSymbol(*symbol))
+      Err(ctx) << "DLS symbol '" << symbol << "' cannot be MTE-tagged";
+    else
+      symbol->setIsTagged(true);
   }
 }
 

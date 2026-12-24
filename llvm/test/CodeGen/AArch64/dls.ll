@@ -23,22 +23,16 @@
 
 define i32 @read_all() {
 ; CHECK-LABEL: read_all:
+; CHECK-NOT:   :got_lo12:g_data
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_data
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_data]
+; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :dls_got_lo12:.Ldls_got_page{{[0-9_]+}}]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_bss
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_bss]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:.Lg_priv
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:.Lg_priv]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_hidden
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_hidden]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_common
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_common]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_ext_const
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_ext_const]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_ext_hidden
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_ext_hidden]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, :got:g_avail_ext
-; CHECK-DAG:   ldr  x{{[0-9]+}}, [x{{[0-9]+}}, :got_lo12:g_avail_ext]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, g_const
 ; CHECK-DAG:   ldr  w{{[0-9]+}}, [x{{[0-9]+}}, :lo12:g_const]
 ; CHECK-DAG:   adrp x{{[0-9]+}}, g_optout1
